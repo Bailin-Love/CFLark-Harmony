@@ -1,0 +1,1127 @@
+/**
+ * CF 优选 · 主页面
+ *
+ * 页面结构（Tabs）：
+ *   扫描  —— 域名优选配置 + 扫描参数 + 进度
+ *   结果  —— 候选列表（IP:端口 / 数据中心 / 延迟 / 状态）
+ */
+
+import { promptAction } from '@kit.ArkUI';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  Candidate, ScanConfig, ScanMode, OptimizeMode, IpVersion, LatencyMode, ResultStatus, DomainInfo, DomainConfig
+} from '../core/Types';
+import { ConfigStore, defaultDomainConfig } from '../core/ConfigStore';
+import { Scanner, ScanHooks, CancellationToken } from '../core/Scanner';
+import { DnsService } from '../core/DnsService';
+import { Geo } from '../core/Geo';
+import { IpUtil } from '../core/IpUtil';
+import { Exporter, ExportFormat, ExportOptions, defaultExportOptions } from '../core/Exporter';
+import { SpeedTest, SpeedTarget, SpeedOutcome } from '../core/SpeedTest';
+import { Ranker, StabilityInfo } from '../core/Ranker';
+import { DEFAULT_SPEED_URL } from '../core/ConfigStore';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { common } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
+
+const DOMAIN: number = 0x0001;
+const TAG: string = 'MainPage';
+const SPEED_HOST: string = 'speed.cloudflare.com';
+const SPEED_WINDOW_MS: number = 6000;
+const MAX_SPEED_BYTES: number = 209715200;
+
+@Component
+export struct MainPage {
+  // ---- 优选模式 ----
+  @State optMode: number = OptimizeMode.QUICK;
+  @State prefilterKeepText: string = '100';
+  @State refineRoundsText: string = '3';
+  @State controlTopText: string = '20';
+
+  // ---- 域名优选 ----
+  @State domainEnabled: boolean = false;
+  @State domain: string = '';
+  @State probePath: string = '/cdn-cgi/trace';
+  @State resolveCandidates: boolean = true;
+  @State dohUrl: string = '';
+  @State domainInfoText: string = '';
+  @State resolving: boolean = false;
+
+  // ---- 扫描参数 ----
+  @State mode: number = ScanMode.OFFICIAL;
+  @State customText: string = '';
+  @State ipVersion: number = 4;
+  @State latencyMode: number = LatencyMode.TCPING;
+  @State portText: string = '443';
+  @State threadsText: string = '16';
+  @State sampleText: string = '2000';
+  @State delayText: string = '500';
+  @State timeoutText: string = '5000';
+  @State resultLimitText: string = '200';
+
+  // ---- 运行状态 ----
+  @State scanning: boolean = false;
+  @State phaseText: string = '就绪';
+  @State done: number = 0;
+  @State total: number = 0;
+  @State passed: number = 0;
+  @State failed: number = 0;
+  @State logs: string[] = [];
+
+  // ---- 结果 / 测速 ----
+  @State results: Candidate[] = [];
+  @State curTab: number = 0;
+  @State speedTesting: boolean = false;
+  @State speedDone: number = 0;
+  @State speedTotal: number = 0;
+
+  private token: CancellationToken = new CancellationToken();
+
+  aboutToDisappear(): void {
+    ConfigStore.saveConfig(this.buildConfig()).catch((e: BusinessError) => {
+      this.log('保存配置失败：' + e.message);
+    });
+  }
+
+  aboutToAppear(): void {
+    this.loadConfig();
+  }
+
+  /** 从持久化恢复配置 */
+  private loadConfig(): void {
+    const cfg: ScanConfig = ConfigStore.loadConfig();
+    this.optMode = cfg.optMode;
+    this.prefilterKeepText = cfg.prefilterKeep.toString();
+    this.refineRoundsText = cfg.refineRounds.toString();
+    this.controlTopText = cfg.controlTop.toString();
+    this.mode = cfg.mode;
+    this.customText = cfg.customText;
+    this.ipVersion = cfg.ipVersion === IpVersion.V6 ? 6 : 4;
+    this.latencyMode = cfg.latencyMode;
+    this.portText = cfg.port.toString();
+    this.threadsText = cfg.threads.toString();
+    this.sampleText = cfg.sampleCount.toString();
+    this.delayText = cfg.delayThreshold.toString();
+    this.timeoutText = cfg.timeoutMs.toString();
+    this.resultLimitText = cfg.resultLimit.toString();
+    const dc: DomainConfig = cfg.domainConfig;
+    this.domainEnabled = dc.enabled;
+    this.domain = dc.domain.length > 0 ? dc.domain : ConfigStore.lastDomain();
+    this.probePath = dc.probePath;
+    this.resolveCandidates = dc.resolveCandidates;
+    this.dohUrl = dc.dohUrl;
+  }
+
+  /** 组装当前界面配置 */
+  private buildConfig(): ScanConfig {
+    const dc: DomainConfig = defaultDomainConfig();
+    dc.enabled = this.domainEnabled;
+    dc.domain = DnsService.normalize(this.domain);
+    dc.probePath = this.probePath;
+    dc.useAsSni = true;
+    dc.resolveCandidates = this.resolveCandidates;
+    dc.dohUrl = this.dohUrl.trim();
+
+    const cfg: ScanConfig = {
+      mode: this.mode === ScanMode.CUSTOM ? ScanMode.CUSTOM : ScanMode.OFFICIAL,
+      optMode: this.optMode === OptimizeMode.PRECISE ? OptimizeMode.PRECISE : OptimizeMode.QUICK,
+      customText: this.customText,
+      ipVersion: this.ipVersion === 6 ? IpVersion.V6 : IpVersion.V4,
+      latencyMode: this.latencyMode === LatencyMode.HTTPING ? LatencyMode.HTTPING : LatencyMode.TCPING,
+      port: this.num(this.portText, 443),
+      threads: this.num(this.threadsText, 64),
+      sampleCount: this.num(this.sampleText, 2000),
+      delayThreshold: this.num(this.delayText, 500),
+      timeoutMs: this.num(this.timeoutText, 3000),
+      probeCount: 1,
+      useTls: true,
+      resultLimit: this.num(this.resultLimitText, 200),
+      speedThreads: 5,
+      speedUrl: 'https://speed.cloudflare.com/__down?bytes=99999999',
+      speedMin: 0.1,
+      domainConfig: dc,
+      prefilterKeep: this.num(this.prefilterKeepText, 100),
+      prefilterTtfbMs: 1200,
+      prefilterTlsMs: 1500,
+      refineRounds: this.num(this.refineRoundsText, 3),
+      refineIntervalMs: 300,
+      refineTimeoutMs: 8000,
+      controlTop: this.num(this.controlTopText, 20),
+      publicHost: 'speed.cloudflare.com',
+      jitterThreshold: 0.6
+    };
+    return cfg;
+  }
+
+  private num(s: string, def: number): number {
+    const n: number = Number(s.trim());
+    return isNaN(n) || n <= 0 ? def : Math.floor(n);
+  }
+
+  private log(msg: string): void {
+    const t: Date = new Date();
+    const hh: string = t.getHours() < 10 ? '0' + t.getHours() : t.getHours().toString();
+    const mm: string = t.getMinutes() < 10 ? '0' + t.getMinutes() : t.getMinutes().toString();
+    const ss: string = t.getSeconds() < 10 ? '0' + t.getSeconds() : t.getSeconds().toString();
+    const line: string = hh + ':' + mm + ':' + ss + '  ' + msg;
+    let arr: string[] = this.logs.slice(0);
+    arr.push(line);
+    if (arr.length > 120) {
+      arr = arr.slice(arr.length - 120, arr.length);
+    }
+    this.logs = arr;
+  }
+
+  /** 解析域名（验证域名是否可用、是否指向 Cloudflare） */
+  private async resolveDomain(): Promise<void> {
+    if (this.resolving) {
+      return;
+    }
+    const host: string = DnsService.normalize(this.domain);
+    if (!DnsService.isValidDomain(host)) {
+      this.domainInfoText = '域名格式不正确';
+      return;
+    }
+    this.resolving = true;
+    this.domainInfoText = '解析中…';
+    let info: DomainInfo = await DnsService.resolve(host);
+    if (!info.ok && this.dohUrl.trim().length > 0) {
+      info = await DnsService.resolveDoh(host, this.dohUrl.trim());
+    }
+    if (info.ok) {
+      let cf: number = 0;
+      for (let i = 0; i < info.ips.length; i++) {
+        if (IpUtil.isCloudflareIp(info.ips[i])) {
+          cf = cf + 1;
+        }
+      }
+      this.domainInfoText = '解析到 ' + info.ips.length.toString() + ' 个地址，其中 Cloudflare 段内 '
+        + cf.toString() + ' 个' + (cf > 0 ? '' : '（该域名可能未接入 Cloudflare）');
+      this.log('域名 ' + host + ' → ' + info.ips.join(', '));
+    } else {
+      this.domainInfoText = '解析失败：' + info.error;
+    }
+    this.resolving = false;
+  }
+
+  /** 开始扫描 */
+  private async startScan(): Promise<void> {
+    if (this.scanning) {
+      return;
+    }
+    const cfg: ScanConfig = this.buildConfig();
+    if (cfg.domainConfig.enabled && !DnsService.isValidDomain(cfg.domainConfig.domain)) {
+      this.log('已启用域名优选，但域名格式不正确');
+      return;
+    }
+    if (cfg.optMode === OptimizeMode.PRECISE && !DnsService.isValidDomain(cfg.domainConfig.domain)) {
+      this.log('精准优选需要填写你的域名（例如 cdn.example.com）');
+      const t: promptAction.ShowToastOptions = { message: '精准优选需要填写域名', duration: 2000 };
+      promptAction.showToast(t);
+      return;
+    }
+    this.scanning = true;
+    this.results = [];
+    this.done = 0;
+    this.total = 0;
+    this.passed = 0;
+    this.failed = 0;
+    this.token.reset();
+    this.curTab = 0;
+    this.log('开始扫描');
+    await ConfigStore.saveConfig(cfg);
+    if (cfg.domainConfig.enabled) {
+      await ConfigStore.rememberDomain(cfg.domainConfig.domain);
+    }
+
+    const hooks: ScanHooks = new ScanHooks();
+    hooks.onPhase = (phase: number, text: string): void => {
+      this.phaseText = text;
+      this.log(text);
+    };
+    hooks.onProgress = (done: number, total: number, passed: number, failed: number): void => {
+      this.done = done;
+      this.total = total;
+      this.passed = passed;
+      this.failed = failed;
+    };
+    hooks.onResult = (c: Candidate): void => {
+      const arr: Candidate[] = this.results.slice(0);
+      arr.push(c);
+      this.results = arr;
+    };
+    hooks.onLog = (msg: string): void => {
+      this.log(msg);
+    };
+
+    try {
+      const list: Candidate[] = await Scanner.scan(cfg, hooks, this.token);
+      this.results = list;
+      this.phaseText = this.token.isCancelled() ? '已停止' : '完成';
+      this.curTab = 1;
+      const toastOpt: promptAction.ShowToastOptions = {
+        message: '扫描完成：合格 ' + this.passed.toString() + ' 个',
+        duration: 2000
+      };
+      promptAction.showToast(toastOpt);
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.log('扫描异常：' + err.message);
+      this.phaseText = '异常';
+    } finally {
+      this.scanning = false;
+    }
+  }
+
+  /** 停止扫描 */
+  private stopScan(): void {
+    this.token.cancel();
+    this.log('正在停止…');
+  }
+
+  /** 延迟显示文本 */
+  private latencyStr(c: Candidate): string {
+    if (c.latency < 0) {
+      return '—';
+    }
+    return c.latency.toFixed(0) + ' ms';
+  }
+
+  /** 状态颜色 */
+  private statusColor(c: Candidate): string {
+    if (c.status === ResultStatus.PASS || c.status === ResultStatus.SPEED_OK) {
+      return '#18A058';
+    }
+    if (c.status === ResultStatus.SLOW) {
+      return '#E6A23C';
+    }
+    if (c.status === ResultStatus.FAILED) {
+      return '#D03050';
+    }
+    return '#909399';
+  }
+
+  /** 数据中心展示文本 */
+  private coloStr(c: Candidate): string {
+    if (c.colo.length === 0) {
+      return '—';
+    }
+    const g = Geo.lookup(c.colo);
+    if (g === null) {
+      return c.colo;
+    }
+    return Geo.flag(c.colo) + ' ' + c.colo + ' ' + g.city;
+  }
+
+  /** 对前 N 条结果做下载测速（串行，避免互相抢带宽） */
+  private async runSpeed(): Promise<void> {
+    if (this.speedTesting || this.results.length === 0) {
+      return;
+    }
+    const n: number = Math.min(5, this.results.length);
+    this.speedTesting = true;
+    this.speedTotal = n;
+    this.speedDone = 0;
+    this.log('开始测速：前 ' + n.toString() + ' 个节点，每个 6 秒');
+    const arr: Candidate[] = this.results.slice(0);
+    for (let i = 0; i < n; i++) {
+      const c: Candidate = arr[i];
+      const target: SpeedTarget = {
+        ip: c.ip,
+        port: c.port,
+        host: SPEED_HOST,
+        url: DEFAULT_SPEED_URL,
+        useTls: true,
+        windowMs: SPEED_WINDOW_MS,
+        maxBytes: MAX_SPEED_BYTES
+      };
+      const out: SpeedOutcome = await SpeedTest.run(target);
+      const u: Candidate = Scanner.clone(c);
+      if (out.ok) {
+        u.speed = out.speedMbps;
+        u.status = ResultStatus.SPEED_OK;
+        this.log('测速 ' + u.ip + ' → ' + out.speedMbps.toFixed(2) + ' MB/s');
+      } else {
+        this.log('测速 ' + u.ip + ' 失败：' + out.error + '（耗时 ' + out.costMs.toFixed(0) + ' ms）');
+      }
+      arr[i] = u;
+      this.results = arr.slice(0);
+      this.speedDone = i + 1;
+    }
+    this.speedTesting = false;
+    const sorted: Candidate[] = this.results.slice(0);
+    sorted.sort((a: Candidate, b: Candidate): number => {
+      if (b.speed !== a.speed) {
+        return b.speed - a.speed;
+      }
+      if (a.latency < 0 && b.latency >= 0) {
+        return 1;
+      }
+      if (b.latency < 0 && a.latency >= 0) {
+        return -1;
+      }
+      return a.latency - b.latency;
+    });
+    this.results = sorted;
+    this.log('测速结束，已按速率重新排序');
+  }
+
+  /** 生成导出内容 */
+  private buildExport(fmt: ExportFormat): string {
+    const opts: ExportOptions = defaultExportOptions();
+    opts.format = fmt;
+    opts.onlyPassed = true;
+    opts.limit = this.num(this.resultLimitText, 200);
+    if (fmt === ExportFormat.CSV) {
+      const picked: Candidate[] = [];
+      for (let i = 0; i < this.results.length; i++) {
+        const c: Candidate = this.results[i];
+        if (opts.onlyPassed && !Exporter.isQualified(c)) {
+          continue;
+        }
+        picked.push(c);
+        if (picked.length >= opts.limit) {
+          break;
+        }
+      }
+      return Exporter.toCsv(picked);
+    }
+    return Exporter.toText(this.results, opts);
+  }
+
+  /** 导出：复制到剪贴板 + 写入应用沙箱文件 */
+  private async doExport(fmt: ExportFormat): Promise<void> {
+    const text: string = this.buildExport(fmt);
+    if (text.length === 0) {
+      this.log('没有可导出的合格结果');
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      await pasteboard.getSystemPasteboard().setData(data);
+      this.log('导出内容已复制到剪贴板');
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.log('复制到剪贴板失败：' + err.message);
+    }
+    const name: string = fmt === ExportFormat.CSV ? 'cf-ips.csv' : 'cf-ips.txt';
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const path: string = ctx.filesDir + '/' + name;
+      const file: fileIo.File = fileIo.openSync(path,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(file.fd, text);
+      fileIo.closeSync(file);
+      this.log('已写入文件：' + path);
+      const toastOpt: promptAction.ShowToastOptions = {
+        message: '已复制到剪贴板，并保存到 ' + path,
+        duration: 3000
+      };
+      promptAction.showToast(toastOpt);
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.log('写文件失败：' + err.message);
+      const toastOpt: promptAction.ShowToastOptions = {
+        message: '已复制到剪贴板', duration: 2000
+      };
+      promptAction.showToast(toastOpt);
+    }
+  }
+
+  @Builder
+  SectionTitle(text: string) {
+    Text(text)
+      .fontSize(15)
+      .fontWeight(FontWeight.Bold)
+      .fontColor('#1F2937')
+      .width('100%')
+      .margin({ top: 14, bottom: 6 })
+  }
+
+  @Builder
+  FieldRow(label: string, value: string, onChange: (v: string) => void) {
+    Row() {
+      Text(label).fontSize(14).fontColor('#4B5563').width(96)
+      TextInput({ text: value })
+        .layoutWeight(1)
+        .height(38)
+        .fontSize(14)
+        .type(InputType.Number)
+        .backgroundColor('#F3F4F6')
+        .onChange((v: string) => {
+          onChange(v);
+        })
+    }
+    .width('100%')
+    .margin({ bottom: 8 })
+  }
+
+  @Builder
+  DomainSection() {
+    Column() {
+      Row() {
+        Text('按域名优选').fontSize(15).fontWeight(FontWeight.Bold).fontColor('#1F2937')
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.domainEnabled })
+          .onChange((v: boolean) => {
+            this.domainEnabled = v;
+            if (v) {
+              this.log('已启用域名优选：将以该域名作为 SNI/Host 测试候选 IP');
+            }
+          })
+      }
+      .width('100%')
+
+      Text('启用后，每个候选 IP 都会以「该域名 + 真实 TLS 证书校验」发起请求，只有真正能为你的域名提供服务的节点才会被选中。')
+        .fontSize(12)
+        .fontColor('#6B7280')
+        .width('100%')
+        .margin({ top: 4 })
+
+      if (this.domainEnabled) {
+        Row() {
+          TextInput({ text: this.domain, placeholder: '例如：cdn.example.com' })
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .backgroundColor('#F3F4F6')
+            .onChange((v: string) => {
+              this.domain = v;
+            })
+          Button(this.resolving ? '解析中' : '解析')
+            .height(40)
+            .fontSize(14)
+            .margin({ left: 8 })
+            .enabled(!this.resolving)
+            .onClick(() => {
+              this.resolveDomain();
+            })
+        }
+        .width('100%')
+        .margin({ top: 10 })
+
+        if (this.domainInfoText.length > 0) {
+          Text(this.domainInfoText)
+            .fontSize(12)
+            .fontColor('#2563EB')
+            .width('100%')
+            .margin({ top: 6 })
+        }
+
+        Row() {
+          Text('探测路径').fontSize(14).fontColor('#4B5563').width(96)
+          TextInput({ text: this.probePath, placeholder: '/cdn-cgi/trace' })
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .backgroundColor('#F3F4F6')
+            .onChange((v: string) => {
+              this.probePath = v;
+            })
+        }
+        .width('100%')
+        .margin({ top: 10 })
+
+        Row() {
+          Text('把域名解析出的 IP 加入候选').fontSize(14).fontColor('#4B5563')
+          Blank()
+          Toggle({ type: ToggleType.Switch, isOn: this.resolveCandidates })
+            .onChange((v: boolean) => {
+              this.resolveCandidates = v;
+            })
+        }
+        .width('100%')
+        .margin({ top: 8 })
+
+        Row() {
+          Text('DoH').fontSize(14).fontColor('#4B5563').width(96)
+          TextInput({ text: this.dohUrl, placeholder: '可选，留空用系统 DNS' })
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .backgroundColor('#F3F4F6')
+            .onChange((v: string) => {
+              this.dohUrl = v;
+            })
+        }
+        .width('100%')
+        .margin({ top: 8 })
+      }
+    }
+    .padding(14)
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(12)
+  }
+
+  @Builder
+  ScanParamSection() {
+    Column() {
+      this.SectionTitle('扫描方式')
+
+      Row() {
+        Button('官方 IP 段')
+          .layoutWeight(1)
+          .height(36)
+          .fontSize(14)
+          .backgroundColor(this.mode === ScanMode.OFFICIAL ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.mode === ScanMode.OFFICIAL ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.mode = ScanMode.OFFICIAL;
+          })
+        Button('自定义')
+          .layoutWeight(1)
+          .height(36)
+          .fontSize(14)
+          .margin({ left: 8 })
+          .backgroundColor(this.mode === ScanMode.CUSTOM ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.mode === ScanMode.CUSTOM ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.mode = ScanMode.CUSTOM;
+          })
+      }
+      .width('100%')
+
+      if (this.mode === ScanMode.CUSTOM) {
+        TextArea({ text: this.customText, placeholder: '每行一条：1.2.3.4 或 1.2.3.4:8443 或 104.16.0.0/16\n以 # 开头为注释' })
+          .width('100%')
+          .height(110)
+          .fontSize(13)
+          .margin({ top: 10 })
+          .backgroundColor('#F3F4F6')
+          .onChange((v: string) => {
+            this.customText = v;
+          })
+      }
+
+      this.SectionTitle('参数')
+
+      Row() {
+        Text('预设').fontSize(14).fontColor('#4B5563').width(96)
+        Button('快速')
+          .height(30)
+          .fontSize(12)
+          .backgroundColor('#EEF2FF')
+          .fontColor('#2563EB')
+          .onClick(() => {
+            this.sampleText = '60';
+            this.threadsText = '8';
+            this.timeoutText = '4000';
+            this.delayText = '500';
+          })
+        Button('标准')
+          .height(30)
+          .fontSize(12)
+          .margin({ left: 8 })
+          .backgroundColor('#EEF2FF')
+          .fontColor('#2563EB')
+          .onClick(() => {
+            this.sampleText = '500';
+            this.threadsText = '16';
+            this.timeoutText = '5000';
+            this.delayText = '500';
+          })
+        Button('深度')
+          .height(30)
+          .fontSize(12)
+          .margin({ left: 8 })
+          .backgroundColor('#EEF2FF')
+          .fontColor('#2563EB')
+          .onClick(() => {
+            this.sampleText = '2000';
+            this.threadsText = '32';
+            this.timeoutText = '6000';
+            this.delayText = '800';
+          })
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Button('IPv4')
+          .layoutWeight(1)
+          .height(34)
+          .fontSize(14)
+          .backgroundColor(this.ipVersion === 4 ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.ipVersion === 4 ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.ipVersion = 4;
+          })
+        Button('IPv6')
+          .layoutWeight(1)
+          .height(34)
+          .fontSize(14)
+          .margin({ left: 8 })
+          .backgroundColor(this.ipVersion === 6 ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.ipVersion === 6 ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.ipVersion = 6;
+          })
+      }
+      .width('100%')
+      .margin({ top: 6 })
+
+      Row() {
+        Button('TCPing（建连延迟）')
+          .layoutWeight(1)
+          .height(34)
+          .fontSize(13)
+          .backgroundColor(this.latencyMode === LatencyMode.TCPING ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.latencyMode === LatencyMode.TCPING ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.latencyMode = LatencyMode.TCPING;
+          })
+        Button('HTTPing（首包延迟）')
+          .layoutWeight(1)
+          .height(34)
+          .fontSize(13)
+          .margin({ left: 8 })
+          .backgroundColor(this.latencyMode === LatencyMode.HTTPING ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.latencyMode === LatencyMode.HTTPING ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.latencyMode = LatencyMode.HTTPING;
+          })
+      }
+      .width('100%')
+      .margin({ top: 8 })
+
+      Row() {
+        Text('端口').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.portText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Text('并发数').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.threadsText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Text('采样数').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.sampleText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Text('延迟阈值 ms').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.delayText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Text('超时 ms').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.timeoutText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      Row() {
+        Text('结果上限').fontSize(14).fontColor('#4B5563').width(96)
+        TextInput({ text: $$this.resultLimitText })
+          .layoutWeight(1)
+          .height(38)
+          .fontSize(14)
+          .type(InputType.Number)
+          .backgroundColor('#F3F4F6')
+      }
+      .width('100%')
+      .margin({ bottom: 8 })
+
+      if (this.optMode === OptimizeMode.PRECISE) {
+        Divider().color('#EEF1F5').margin({ bottom: 8 })
+        Row() {
+          Text('初筛保留数').fontSize(14).fontColor('#4B5563').width(96)
+          TextInput({ text: $$this.prefilterKeepText })
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .type(InputType.Number)
+            .backgroundColor('#F3F4F6')
+        }
+        .width('100%')
+        .margin({ bottom: 8 })
+
+        Row() {
+          Text('细筛次数').fontSize(14).fontColor('#4B5563').width(96)
+          TextInput({ text: $$this.refineRoundsText })
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .type(InputType.Number)
+            .backgroundColor('#F3F4F6')
+        }
+        .width('100%')
+        .margin({ bottom: 8 })
+
+        Row() {
+          Text('对照测试数').fontSize(14).fontColor('#4B5563').width(96)
+          TextInput({ text: $$this.controlTopText })
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .type(InputType.Number)
+            .backgroundColor('#F3F4F6')
+        }
+        .width('100%')
+        .margin({ bottom: 8 })
+      }
+    }
+    .padding(14)
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(12)
+    .margin({ top: 12 })
+  }
+
+  @Builder
+  ModeSection() {
+    Column() {
+      Text('优选模式').fontSize(15).fontWeight(FontWeight.Bold).fontColor('#1F2937')
+        .width('100%')
+
+      Row() {
+        Button('快速扫描')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(14)
+          .backgroundColor(this.optMode === OptimizeMode.QUICK ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.optMode === OptimizeMode.QUICK ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.optMode = OptimizeMode.QUICK;
+          })
+        Button('精准优选')
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(14)
+          .margin({ left: 8 })
+          .backgroundColor(this.optMode === OptimizeMode.PRECISE ? '#2563EB' : '#F3F4F6')
+          .fontColor(this.optMode === OptimizeMode.PRECISE ? Color.White : '#4B5563')
+          .onClick(() => {
+            this.optMode = OptimizeMode.PRECISE;
+          })
+      }
+      .width('100%')
+      .margin({ top: 10 })
+
+      Text(this.optMode === OptimizeMode.PRECISE
+        ? '初筛（公共域名：TLS 握手 + TTFB）→ 细筛（你的域名端到端多次测试）→ Top 对照测试 → 稳定性优先排序'
+        : '仅初筛：用公共域名测量每个候选 IP 的 TLS 握手与首包耗时，快速剔除明显不可用的 IP')
+        .fontSize(12)
+        .fontColor('#6B7280')
+        .width('100%')
+        .margin({ top: 8 })
+
+      if (this.optMode === OptimizeMode.PRECISE) {
+        Text('提示：换 Wi-Fi、切移动数据、或网络环境明显变化后，建议重新优选。')
+          .fontSize(12)
+          .fontColor('#B45309')
+          .width('100%')
+          .margin({ top: 6 })
+      }
+    }
+    .padding(14)
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(12)
+    .margin({ bottom: 12 })
+  }
+
+  @Builder
+  LogPanel() {
+    Column() {
+      Text('运行日志').fontSize(13).fontWeight(FontWeight.Bold).fontColor('#4B5563').width('100%')
+      if (this.logs.length === 0) {
+        Text('暂无日志').fontSize(11).fontColor('#9CA3AF').width('100%').margin({ top: 4 })
+      } else {
+        Column() {
+          ForEach(this.logs.slice(Math.max(0, this.logs.length - 12), this.logs.length), (line: string, idx: number) => {
+            Text(line).fontSize(11).fontColor('#6B7280').width('100%').margin({ top: 2 })
+          }, (line: string, idx: number) => idx.toString() + '#' + line)
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .padding(12)
+    .width('100%')
+    .backgroundColor(Color.White)
+    .borderRadius(12)
+    .margin({ top: 12 })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  BottomBar() {
+    Column() {
+      if (this.scanning || this.total > 0) {
+        Progress({ value: this.done, total: this.total > 0 ? this.total : 1, type: ProgressType.Linear })
+          .width('100%')
+          .height(6)
+        Row() {
+          Text(this.phaseText).fontSize(11).fontColor('#6B7280')
+          Blank()
+          Text(this.done.toString() + '/' + this.total.toString()
+            + '  合格 ' + this.passed.toString()
+            + '  失败 ' + this.failed.toString())
+            .fontSize(11)
+            .fontColor('#6B7280')
+        }
+        .width('100%')
+        .margin({ top: 4, bottom: 6 })
+      }
+
+      Row() {
+        Button(this.scanning ? '扫描中…' : '开始优选')
+          .layoutWeight(1)
+          .height(44)
+          .fontSize(16)
+          .backgroundColor(this.scanning ? '#9CA3AF' : '#2563EB')
+          .enabled(!this.scanning)
+          .onClick(() => {
+            this.startScan();
+          })
+        Button('停止')
+          .width(84)
+          .height(44)
+          .fontSize(15)
+          .margin({ left: 10 })
+          .backgroundColor('#F3F4F6')
+          .fontColor('#D03050')
+          .enabled(this.scanning)
+          .onClick(() => {
+            this.stopScan();
+          })
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 8, bottom: 10 })
+    .backgroundColor(Color.White)
+    .shadow({ radius: 8, color: '#1A000000', offsetY: -2 })
+  }
+  @Builder
+  ScanTab() {
+    Scroll() {
+      Column() {
+        this.ModeSection()
+        this.DomainSection()
+        this.ScanParamSection()
+        this.LogPanel()
+        Blank().height(24)
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14 })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F5F6F8')
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  ResultTab() {
+    Column() {
+      Row() {
+        Text('结果').fontSize(15).fontWeight(FontWeight.Bold).fontColor('#1F2937')
+        Blank()
+        Text(this.results.length.toString() + ' 条').fontSize(12).fontColor('#6B7280')
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 12, bottom: 8 })
+
+      if (this.results.length > 0) {
+        Row() {
+          Button(this.speedTesting ? '测速中…' : '测速前 5')
+            .layoutWeight(1)
+            .height(32)
+            .fontSize(12)
+            .backgroundColor(this.speedTesting ? '#93C5FD' : '#2563EB')
+            .fontColor(Color.White)
+            .enabled(!this.speedTesting)
+            .onClick(() => {
+              this.runSpeed();
+            })
+          Button('导出 TXT')
+            .layoutWeight(1)
+            .height(32)
+            .fontSize(12)
+            .margin({ left: 8 })
+            .backgroundColor('#EEF2FF')
+            .fontColor('#2563EB')
+            .onClick(() => {
+              this.doExport(ExportFormat.PLAIN_COLO_DELAY);
+            })
+          Button('导出 CSV')
+            .layoutWeight(1)
+            .height(32)
+            .fontSize(12)
+            .margin({ left: 8 })
+            .backgroundColor('#EEF2FF')
+            .fontColor('#2563EB')
+            .onClick(() => {
+              this.doExport(ExportFormat.CSV);
+            })
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14 })
+        .margin({ bottom: 8 })
+      }
+
+      if (this.speedTesting) {
+        Text('测速中 ' + this.speedDone.toString() + ' / ' + this.speedTotal.toString() + '（每个 6 秒窗口）')
+          .fontSize(11)
+          .fontColor('#2563EB')
+          .width('100%')
+          .padding({ left: 14, right: 14, bottom: 6 })
+      }
+
+      if (this.results.length === 0) {
+        Column() {
+          Text('暂无结果').fontSize(14).fontColor('#9CA3AF')
+          Text('回到「扫描」页开始优选').fontSize(12).fontColor('#C0C4CC').margin({ top: 6 })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+      } else {
+        List({ space: 8 }) {
+          ForEach(this.results, (c: Candidate) => {
+            ListItem() {
+              Row() {
+                Column() {
+                  Text(c.ip + ':' + c.port.toString())
+                    .fontSize(14)
+                    .fontFamily('HarmonyOS Sans Mono')
+                    .fontColor('#1F2937')
+                    .maxLines(1)
+                  Row() {
+                    Text(this.coloStr(c))
+                      .fontSize(11)
+                      .fontColor('#6B7280')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(' · ' + Ranker.info(c).text)
+                      .fontSize(11)
+                      .fontColor(Ranker.info(c).color)
+                      .maxLines(1)
+                  }
+                  .margin({ top: 2 })
+                  if (Ranker.failDetail(c).length > 0) {
+                    Text(Ranker.failDetail(c))
+                      .fontSize(10)
+                      .fontColor('#9CA3AF')
+                      .margin({ top: 2 })
+                      .maxLines(1)
+                  }
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Column() {
+                  Text(this.latencyStr(c))
+                    .fontSize(14)
+                    .fontColor(this.statusColor(c))
+                    .fontWeight(FontWeight.Bold)
+                  Text(c.speed > 0 ? c.speed.toFixed(2) + ' MB/s'
+                    : (c.status === ResultStatus.PASS ? '合格'
+                      : c.status === ResultStatus.SLOW ? '偏慢'
+                        : c.status === ResultStatus.FAILED ? '失败'
+                          : c.status === ResultStatus.SPEED_OK ? '已测速' : '待测'))
+                    .fontSize(11)
+                    .fontColor(c.speed > 0 ? '#2563EB' : this.statusColor(c))
+                    .margin({ top: 2 })
+                }
+                .alignItems(HorizontalAlign.End)
+                .width(80)
+              }
+              .width('100%')
+              .padding(12)
+              .backgroundColor(Color.White)
+              .borderRadius(10)
+              .alignItems(VerticalAlign.Center)
+            }
+          }, (c: Candidate, index: number) => c.ip + ':' + c.port.toString() + '#'
+            + index.toString() + '#' + c.status.toString() + '#' + c.speed.toFixed(2)
+            + '#' + c.stableFlag.toString() + '#' + c.score.toFixed(0) + '#' + c.successCount.toString())
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .padding({ left: 14, right: 14 })
+        .scrollBar(BarState.Off)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F5F6F8')
+  }
+
+  build() {
+    Column() {
+      Row() {
+        Text('CF 优选').fontSize(20).fontWeight(FontWeight.Bold).fontColor('#1F2937')
+        Blank()
+        Text(this.domainEnabled && this.domain.length > 0
+          ? DnsService.normalize(this.domain) : '按 IP 段优选')
+          .fontSize(12)
+          .fontColor('#2563EB')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 10, bottom: 6 })
+
+      Tabs({ index: this.curTab, barPosition: BarPosition.Start }) {
+        TabContent() {
+          this.ScanTab()
+        }
+        .tabBar('扫描')
+
+        TabContent() {
+          this.ResultTab()
+        }
+        .tabBar('结果')
+      }
+      .barMode(BarMode.Fixed)
+      .layoutWeight(1)
+      .onChange((index: number) => {
+        this.curTab = index;
+      })
+
+      this.BottomBar()
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#F5F6F8')
+  }
+}

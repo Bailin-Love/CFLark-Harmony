@@ -1,0 +1,1390 @@
+/**
+ * CFLark - HarmonyOS 版 Cloudflare IP 优选
+ * 界面：深色优先 / 卡片化 / 可折叠 / 底部悬浮页签（沉浸光感）
+ */
+import { promptAction, uiMaterial } from '@kit.ArkUI';
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { common } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
+import {
+  Candidate, ScanConfig, ScanMode, IpVersion, Stage, Verdict, VerdictText, DomainInfo, ScanProgress
+} from '../core/Types';
+import { ConfigStore, DEFAULT_TRACE_HOST, DEFAULT_TRACE_PATH } from '../core/ConfigStore';
+import { Scanner, ScanHooks, CancellationToken } from '../core/Scanner';
+import { Ranker, StabilityInfo } from '../core/Ranker';
+import { DnsService } from '../core/DnsService';
+import { Exporter, ExportFormat, ExportOptions, defaultExportOptions } from '../core/Exporter';
+import { Geo } from '../core/Geo';
+import { SpeedTest, SpeedTarget } from '../core/SpeedTest';
+import { SpeedResult } from '../core/Types';
+
+// ---------- 主题色（深色为默认方案）----------
+const D_BG0: string = '#09090B';
+const D_BG1: string = '#111114';
+const D_CARD: string = 'rgba(24,24,27,0.72)';
+const D_CARD_SOLID: string = '#18181B';
+const D_SOFT: string = '#27272A';
+const D_TXT: string = '#FAFAFA';
+const D_TXT2: string = '#A1A1AA';
+const D_TXT3: string = '#8B8B95';
+const D_LINE: string = 'rgba(255,255,255,0.08)';
+const ACCENT: string = '#4F46E5';
+const ACCENT_2: string = '#6366F1';
+const OK_C: string = '#10B981';
+const WARN_C: string = '#F59E0B';
+const BAD_C: string = '#F43F5E';
+const SNI_C: string = '#F79009';
+
+@Entry
+@Component
+struct Index {
+  // ---- 主题 ----
+  @State dark: boolean = true;
+
+  // ---- 壳层 ----
+  @State curTab: number = 0;
+  @State headerH: number = 0;
+
+  // ---- 折叠 ----
+  @State exMode: boolean = true;
+  @State exDomain: boolean = true;
+  @State exParam: boolean = true;
+  @State exStage: boolean = false;
+  @State exSpeed: boolean = false;
+  @State exLog: boolean = true;
+
+  // ---- 候选来源 ----
+  @State mode: number = ScanMode.OFFICIAL;
+  @State customText: string = '';
+
+  // ---- 扫描基础参数 ----
+  @State ipVersion: number = 4;
+  @State portText: string = '443';
+  @State sampleText: string = '200';
+  @State tcpPingsText: string = '4';
+  @State tcpTimeoutText: string = '1000';
+  @State lossRateText: string = '0.15';
+  @State tcpConcurrencyText: string = '24';
+  @State stage2LimitText: string = '0';
+
+  // ---- trace 探针 ----
+  @State traceHost: string = DEFAULT_TRACE_HOST;
+  @State tracePath: string = DEFAULT_TRACE_PATH;
+  @State traceConcurrencyText: string = '12';
+  @State traceTimeoutText: string = '3000';
+  @State stage3LimitText: string = '100';
+
+  // ---- 测速 ----
+  @State enableSpeed: boolean = false;
+  @State speedWindowText: string = '4000';
+  @State speedWarmupText: string = '1000';
+
+  // ---- 域名优选 ----
+  @State enableDomain: boolean = false;
+  @State domain: string = '';
+  @State domainRoundsText: string = '3';
+  @State controlTopText: string = '20';
+  @State domainInfoText: string = '';
+  @State resolving: boolean = false;
+
+  // ---- 权重 / 上限 ----
+  @State delayWeightText: string = '0.3';
+  @State speedWeightText: string = '0.7';
+  @State resultLimitText: string = '0';
+
+  // ---- 运行态 ----
+  @State scanning: boolean = false;
+  @State phaseText: string = '就绪';
+  @State done: number = 0;
+  @State total: number = 0;
+  @State passed: number = 0;
+  @State failed: number = 0;
+  @State logs: string[] = [];
+  @State results: Candidate[] = [];
+  @State testing: boolean = false;
+  @State testInfo: string = '';
+
+  private token: CancellationToken = new CancellationToken();
+  private ctx: common.UIAbilityContext | undefined = undefined;
+
+  aboutToAppear(): void {
+    this.ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.loadConfig();
+  }
+
+  // ================= 配置 =================
+  private loadConfig(): void {
+    const c: ScanConfig = ConfigStore.load();
+    this.mode = c.mode;
+    this.customText = c.customText;
+    this.ipVersion = c.ipVersion;
+    this.portText = c.port.toString();
+    this.sampleText = c.sampleCount.toString();
+    this.tcpPingsText = c.tcpPings.toString();
+    this.tcpTimeoutText = c.tcpTimeoutMs.toString();
+    this.lossRateText = c.maxLossRate.toString();
+    this.tcpConcurrencyText = c.tcpConcurrency.toString();
+    this.stage2LimitText = c.stage2Limit.toString();
+    this.traceHost = c.traceHost;
+    this.tracePath = c.tracePath;
+    this.traceConcurrencyText = c.traceConcurrency.toString();
+    this.traceTimeoutText = c.traceTimeoutMs.toString();
+    this.stage3LimitText = c.stage3Limit.toString();
+    this.enableSpeed = c.enableSpeed;
+    this.speedWindowText = c.speedWindowMs.toString();
+    this.speedWarmupText = c.speedWarmupMs.toString();
+    this.enableDomain = c.enableDomain;
+    this.domain = c.domain;
+    this.domainRoundsText = c.domainRounds.toString();
+    this.controlTopText = c.controlTop.toString();
+    this.delayWeightText = c.delayWeight.toString();
+    this.speedWeightText = c.speedWeight.toString();
+    this.resultLimitText = c.resultLimit.toString();
+  }
+
+  private intOf(s: string, def: number): number {
+    const v: number = parseInt(s.trim(), 10);
+    return isNaN(v) ? def : v;
+  }
+
+  private floatOf(s: string, def: number): number {
+    const v: number = parseFloat(s.trim());
+    return isNaN(v) ? def : v;
+  }
+
+  private buildConfig(): ScanConfig {
+    const c: ScanConfig = {
+      mode: this.mode as ScanMode,
+      ipVersion: (this.ipVersion === 6 ? IpVersion.V6 : IpVersion.V4),
+      port: this.intOf(this.portText, 443),
+      sampleCount: this.intOf(this.sampleText, 200),
+      customText: this.customText,
+
+      tcpPings: this.intOf(this.tcpPingsText, 4),
+      tcpSkipFirst: true,
+      tcpTimeoutMs: this.intOf(this.tcpTimeoutText, 1000),
+      maxLossRate: this.floatOf(this.lossRateText, 0.15),
+      tcpConcurrency: this.intOf(this.tcpConcurrencyText, 24),
+      stage2Limit: this.intOf(this.stage2LimitText, 0),
+
+      traceHost: this.traceHost.trim().length > 0 ? this.traceHost.trim() : DEFAULT_TRACE_HOST,
+      tracePath: this.tracePath.trim().length > 0 ? this.tracePath.trim() : DEFAULT_TRACE_PATH,
+      traceConcurrency: this.intOf(this.traceConcurrencyText, 12),
+      traceTimeoutMs: this.intOf(this.traceTimeoutText, 3000),
+      stage3Limit: this.intOf(this.stage3LimitText, 100),
+
+      enableSpeed: this.enableSpeed,
+      speedUrl: 'https://speed.cloudflare.com/__down?bytes=99999999',
+      speedWindowMs: this.intOf(this.speedWindowText, 4000),
+      speedWarmupMs: this.intOf(this.speedWarmupText, 1000),
+      speedConcurrency: 1,
+
+      enableDomain: this.enableDomain,
+      domain: DnsService.normalize(this.domain),
+      domainRounds: this.intOf(this.domainRoundsText, 3),
+      controlTop: this.intOf(this.controlTopText, 20),
+
+      delayWeight: this.floatOf(this.delayWeightText, 0.3),
+      speedWeight: this.floatOf(this.speedWeightText, 0.7),
+      resultLimit: this.intOf(this.resultLimitText, 0)
+    };
+    if (!c.enableDomain) {
+      c.domain = '';
+    }
+    return c;
+  }
+
+  // ================= 日志 =================
+  private addLog(msg: string): void {
+    const d: Date = new Date();
+    const hh: string = d.getHours() < 10 ? '0' + d.getHours() : d.getHours().toString();
+    const mm: string = d.getMinutes() < 10 ? '0' + d.getMinutes() : d.getMinutes().toString();
+    const ss: string = d.getSeconds() < 10 ? '0' + d.getSeconds() : d.getSeconds().toString();
+    const line: string = hh + ':' + mm + ':' + ss + ' ' + msg;
+    const arr: string[] = this.logs.slice(0);
+    arr.push(line);
+    while (arr.length > 120) {
+      arr.shift();
+    }
+    this.logs = arr;
+  }
+
+  private toast(msg: string): void {
+    const opt: promptAction.ShowToastOptions = { message: msg, duration: 2000 };
+    promptAction.showToast(opt);
+  }
+
+  // ================= 域名解析 =================
+  private async doResolve(): Promise<void> {
+    const d: string = DnsService.normalize(this.domain);
+    if (!DnsService.isValidDomain(d)) {
+      this.toast('请输入有效域名，例如 cdn.example.com');
+      return;
+    }
+    this.resolving = true;
+    this.domainInfoText = '解析中…';
+    try {
+      const info: DomainInfo = await DnsService.resolve(d);
+      if (info.ok && info.ips.length > 0) {
+        this.domainInfoText = '解析到 ' + info.ips.length + ' 个地址' + (info.isCloudflare ? '（Cloudflare 段）' : '（非 Cloudflare 段）');
+        this.addLog('域名 ' + d + ' 解析到 ' + info.ips.length + ' 个地址');
+      } else {
+        this.domainInfoText = '解析失败：' + info.error;
+        this.addLog('域名 ' + d + ' 解析失败 ' + info.error);
+      }
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.domainInfoText = '解析异常 ' + err.code;
+    }
+    this.resolving = false;
+  }
+
+  // ================= 扫描 =================
+  private async startScan(): Promise<void> {
+    if (this.scanning) {
+      return;
+    }
+    const cfg: ScanConfig = this.buildConfig();
+    if (cfg.enableDomain && !DnsService.isValidDomain(cfg.domain)) {
+      this.toast('开启域名优选时必须填写域名');
+      this.addLog('域名优选已开启，但域名无效');
+      return;
+    }
+    if (cfg.mode === ScanMode.CUSTOM && cfg.customText.trim().length === 0) {
+      this.toast('自定义模式请先填写 IP 列表');
+      return;
+    }
+    this.token.reset();
+    this.scanning = true;
+    this.results = [];
+    this.done = 0;
+    this.total = 0;
+    this.passed = 0;
+    this.failed = 0;
+    this.phaseText = '准备中';
+    this.curTab = 0;
+    this.addLog('开始优选：' + (cfg.enableDomain ? '绑定域名 ' + cfg.domain : '不绑域名'));
+
+    const hooks: ScanHooks = new ScanHooks();
+    hooks.onPhase = (phase: number, text: string): void => {
+      this.phaseText = text;
+      this.addLog(text);
+    };
+    hooks.onProgress = (done: number, total: number, passed: number, failed: number): void => {
+      this.done = done;
+      this.total = total;
+      this.passed = passed;
+      this.failed = failed;
+    };
+    hooks.onResult = (c: Candidate): void => {
+      // 增量展示：每完成一个候选就刷新（列表在同一次扫描里逐渐变长）
+      const arr: Candidate[] = this.results.slice(0);
+      arr.push(c);
+      this.results = arr;
+    };
+    hooks.onLog = (msg: string): void => {
+      this.addLog(msg);
+    };
+
+    try {
+      const list: Candidate[] = await Scanner.run(cfg, hooks, this.token);
+      this.results = list;
+      this.phaseText = '完成';
+      this.addLog('扫描结束，共 ' + list.length + ' 条结果');
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.addLog('扫描异常：' + err.code + ' ' + err.message);
+    }
+    this.scanning = false;
+  }
+
+  private stopScan(): void {
+    this.token.cancel();
+    this.phaseText = '已停止';
+    this.addLog('用户中止扫描');
+  }
+
+  // ================= 测速 =================
+  private async runSpeed(): Promise<void> {
+    if (this.testing || this.results.length === 0) {
+      return;
+    }
+    this.testing = true;
+    const src: Candidate[] = this.results.slice(0);
+    const top: Candidate[] = [];
+    for (let i = 0; i < src.length && top.length < 5; i++) {
+      if (src[i].traceOk) {
+        top.push(src[i]);
+      }
+    }
+    if (top.length === 0) {
+      this.testing = false;
+      this.toast('没有可用节点可测速');
+      return;
+    }
+    const out: Candidate[] = [];
+    for (let i = 0; i < top.length; i++) {
+      this.testInfo = '测速中 ' + (i + 1) + ' / ' + top.length;
+      const c: Candidate = top[i];
+      const t: SpeedTarget = {
+        ip: c.ip,
+        port: c.port,
+        host: this.traceHost.trim().length > 0 ? this.traceHost.trim() : DEFAULT_TRACE_HOST,
+        url: 'https://' + (this.traceHost.trim().length > 0 ? this.traceHost.trim() : DEFAULT_TRACE_HOST) + '/__down?bytes=99999999',
+        timeoutMs: 15000,
+        windowMs: this.intOf(this.speedWindowText, 4000),
+        warmupMs: this.intOf(this.speedWarmupText, 1000),
+        sampleMs: 500,
+        maxBytes: 209715200
+      };
+      const r: SpeedResult = await SpeedTest.run(t);
+      c.avgSpeedMbps = r.ok ? r.avgMbps : 0;
+      c.maxSpeedMbps = r.ok ? r.maxMbps : 0;
+      out.push(c);
+      this.addLog('测速 ' + c.ip + ' → ' + (r.ok ? r.avgMbps.toFixed(2) + ' MB/s' : ('失败 ' + r.error)));
+    }
+    const cfg: ScanConfig = this.buildConfig();
+    cfg.enableSpeed = true;
+    const rest: Candidate[] = [];
+    for (let i = 0; i < src.length; i++) {
+      let hit: boolean = false;
+      for (let j = 0; j < top.length; j++) {
+        if (src[i].ip === top[j].ip && src[i].port === top[j].port) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        rest.push(src[i]);
+      }
+    }
+    const merged: Candidate[] = out.concat(rest);
+    Ranker.apply(merged, cfg, 0.6);
+    this.results = merged;
+    this.testing = false;
+    this.testInfo = '';
+  }
+
+  // ================= 导出 =================
+  private async doExport(fmt: ExportFormat): Promise<void> {
+    if (this.results.length === 0) {
+      this.toast('没有可导出的结果');
+      return;
+    }
+    const opt: ExportOptions = defaultExportOptions();
+    opt.format = fmt;
+    opt.onlyQualified = false;
+    opt.limit = 0;
+    const text: string = fmt === ExportFormat.CSV
+      ? Exporter.toCsv(this.results, opt)
+      : Exporter.toText(this.results, opt);
+
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      await pasteboard.getSystemPasteboard().setData(data);
+    } catch (e) {
+      this.addLog('写剪贴板失败');
+    }
+
+    let path: string = '';
+    try {
+      const ctx = this.ctx;
+      if (ctx !== undefined) {
+        const name: string = Exporter.suggestFileName(fmt, this.buildConfig());
+        path = ctx.filesDir + '/' + name;
+        const file = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+        fileIo.writeSync(file.fd, text);
+        fileIo.closeSync(file);
+      }
+    } catch (e) {
+      const err: BusinessError = e as BusinessError;
+      this.addLog('写文件失败 ' + err.code);
+    }
+    this.toast(path.length > 0 ? ('已复制到剪贴板，并存到 ' + path) : '已复制到剪贴板');
+    this.addLog('导出完成，长度 ' + text.length);
+  }
+
+  // ================= 域名记忆 =================
+  private saveAll(): void {
+    const cfg: ScanConfig = this.buildConfig();
+    ConfigStore.save(cfg);
+    if (cfg.domain.length > 0) {
+      ConfigStore.rememberDomain(cfg.domain);
+    }
+  }
+
+  // ================= 工具 =================
+  private cardBg(): string {
+    return this.dark ? D_CARD : 'rgba(255,255,255,0.86)';
+  }
+
+  private txt(): string {
+    return this.dark ? D_TXT : '#111827';
+  }
+
+  private txt2(): string {
+    return this.dark ? D_TXT2 : '#4B5563';
+  }
+
+  private txt3(): string {
+    return this.dark ? D_TXT3 : '#9CA3AF';
+  }
+
+  private line(): string {
+    return this.dark ? D_LINE : 'rgba(15,23,42,0.08)';
+  }
+
+  private soft(): string {
+    return this.dark ? D_SOFT : '#F1F5F9';
+  }
+
+  private coloOf(c: Candidate): string {
+    if (c.colo.length > 0) {
+      const city: string = Geo.city(c.colo);
+      return c.colo + (city.length > 0 ? ' ' + city : '');
+    }
+    return '';
+  }
+
+  private stageText(c: Candidate): string {
+    if (c.stage === Stage.DOMAIN) {
+      return '域名细测';
+    }
+    if (c.stage === Stage.SPEED) {
+      return '已测速';
+    }
+    if (c.stage === Stage.TRACE) {
+      return '探针通过';
+    }
+    if (c.stage === Stage.TCP) {
+      return 'TCP 通过';
+    }
+    return '未通过';
+  }
+  // ============================================================
+  //  界面
+  // ============================================================
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      // 底层渐变
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          angle: 160,
+          colors: this.dark
+            ? [['#09090B', 0.0], ['#111114', 0.45], ['#0B0B10', 1.0]]
+            : [['#F5F7FC', 0.0], ['#E9EEFB', 1.0]]
+        })
+
+      // 内容 + 底部悬浮页签（沉浸光感）
+      Tabs({ index: this.curTab, barPosition: BarPosition.End }) {
+        TabContent() {
+          Column() {
+            this.ScanPage()
+          }
+          .width('100%')
+          .height('100%')
+        }.tabBar(this.TabItem('扫描', 0))
+
+        TabContent() {
+          Column() {
+            this.ResultPage()
+          }
+          .width('100%')
+          .height('100%')
+        }.tabBar(this.TabItem('结果', 1))
+      }
+      .width('100%')
+      .height('100%')
+      .barMode(BarMode.Fixed)
+      .barOverlap(true)
+      .barHeight(62)
+      .barFloatingStyle({
+        barBottomMargin: 12,
+        systemMaterial: new uiMaterial.ImmersiveMaterial({
+          style: uiMaterial.ImmersiveStyle.THIN,
+          interactive: true,
+          materialColor: this.dark ? '#141418' : '#FFFFFF'
+        })
+      })
+      .onChange((index: number) => {
+        this.curTab = index;
+      })
+
+      // 顶部标题 + 操作区（覆盖层，不占 Tabs 空间）
+      Column() {
+        this.Header()
+        this.ActionBar()
+      }
+      .width('100%')
+      .backgroundColor(this.dark ? 'rgba(9,9,11,0.97)' : 'rgba(245,247,252,0.98)')
+      .onAreaChange((oldV: Area, newV: Area) => {
+        this.headerH = newV.height as number;
+      })
+    }
+    .width('100%')
+    .height('100%')
+  }
+  @Builder Header() {
+    Row() {
+      Column() {
+        Text('CFLark')
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.txt())
+        Text('Cloudflare 智能优选')
+          .fontSize(11)
+          .fontColor(this.txt3())
+          .margin({ top: 2 })
+      }
+      .alignItems(HorizontalAlign.Start)
+
+      Blank()
+
+      Row() {
+        Text(this.dark ? '深色' : '浅色')
+          .fontSize(12)
+          .fontColor(this.txt2())
+      }
+      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+      .backgroundColor(this.soft())
+      .borderRadius(20)
+      .onClick(() => {
+        this.dark = !this.dark;
+      })
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 10, bottom: 10 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder ActionBar() {
+    Column() {
+      Row() {
+        Text(this.phaseText)
+          .fontSize(12)
+          .fontColor(this.txt2())
+        Blank()
+        Text(this.total > 0 ? (this.done + '/' + this.total + '  通过 ' + this.passed + '  失败 ' + this.failed) : '')
+          .fontSize(11)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+
+      if (this.total > 0) {
+        Progress({ value: this.done, total: this.total, type: ProgressType.Linear })
+          .color(ACCENT_2)
+          .backgroundColor('rgba(148,163,184,0.14)')
+          .height(6)
+          .borderRadius(3)
+          .margin({ top: 8 })
+      }
+
+      Row() {
+        Button(this.scanning ? '停止' : '开始优选')
+          .height(42)
+          .layoutWeight(1)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.scanning ? BAD_C : ACCENT)
+          .borderRadius(12)
+          .onClick(() => {
+            if (this.scanning) {
+              this.stopScan();
+            } else {
+              this.startScan();
+            }
+          })
+      }
+      .width('100%')
+      .margin({ top: 10 })
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 2, bottom: 12 })
+  }
+
+  @Builder TabItem(label: string, idx: number) {
+    Column() {
+      Text(label)
+        .fontSize(13)
+        .fontWeight(this.curTab === idx ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.curTab === idx ? ACCENT_2 : this.txt3())
+    }
+    .justifyContent(FlexAlign.Center)
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder ScanPage() {
+    Scroll() {
+      Column() {
+        this.CardMode()
+        this.CardDomain()
+        this.CardSource()
+        this.CardBase()
+        this.CardTrace()
+        this.CardSpeed()
+        this.CardWeight()
+        this.CardLog()
+        Column().height(150)
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: this.headerH + 4 })
+    }
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+  }
+
+  @Builder ResultPage() {
+    Column() {
+      Row() {
+        Button(this.testing ? (this.testInfo.length > 0 ? this.testInfo : '测速中…') : '测速前 5')
+          .height(34)
+          .layoutWeight(1)
+          .fontSize(12)
+          .fontColor('#FFFFFF')
+          .backgroundColor(this.testing ? ACCENT_2 : ACCENT)
+          .borderRadius(10)
+          .enabled(!this.testing)
+          .onClick(() => {
+            this.runSpeed();
+          })
+
+        Button('TXT')
+          .height(34)
+          .width(58)
+          .fontSize(12)
+          .fontColor(this.txt2())
+          .backgroundColor(this.soft())
+          .borderRadius(10)
+          .margin({ left: 8 })
+          .onClick(() => {
+            this.doExport(ExportFormat.PLAIN_COLO);
+          })
+
+        Button('CSV')
+          .height(34)
+          .width(58)
+          .fontSize(12)
+          .fontColor(this.txt2())
+          .backgroundColor(this.soft())
+          .borderRadius(10)
+          .margin({ left: 8 })
+          .onClick(() => {
+            this.doExport(ExportFormat.CSV);
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: this.headerH + 6, bottom: 10 })
+
+      if (this.results.length === 0) {
+        Column() {
+          Text('还没有结果')
+            .fontSize(15)
+            .fontColor(this.txt2())
+          Text('回到「扫描」页，点开始优选')
+            .fontSize(12)
+            .fontColor(this.txt3())
+            .margin({ top: 6 })
+        }
+        .width('100%')
+        .padding({ top: 60, bottom: 30 })
+      }
+
+      Scroll() {
+        Column() {
+          ForEach(this.results, (c: Candidate) => {
+            this.ResultRow(c)
+          }, (c: Candidate) => c.ip + ':' + c.port + '#' + c.stage.toString() + '#' + c.verdict.toString() +
+            '#' + c.avgSpeedMbps.toFixed(2) + '#' + c.finalScore.toFixed(3))
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 118 })
+      }
+      .width('100%')
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder ResultRow(c: Candidate) {
+    Column() {
+      Row() {
+        Text(Exporter.endpoint(c, true))
+          .fontSize(14)
+          .fontColor(this.txt())
+        Blank()
+        Text(Ranker.delayOf(c) >= 0 ? (Math.round(Ranker.delayOf(c)).toString() + ' ms') : '-')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Ranker.delayOf(c) >= 0 ? OK_C : this.txt3())
+      }
+      .width('100%')
+
+      Row() {
+        Text((c.colo.length > 0 ? (c.colo + ' ' + Geo.city(c.colo)) : '') +
+          (c.verdict !== Verdict.UNKNOWN ? (' · ' + Ranker.info(c).text) : ''))
+          .fontSize(11)
+          .fontColor(c.verdict !== Verdict.UNKNOWN ? Ranker.info(c).color : this.txt2())
+        Blank()
+        if (c.avgSpeedMbps > 0) {
+          Text(c.avgSpeedMbps.toFixed(2) + ' MB/s')
+            .fontSize(11)
+            .fontColor(ACCENT_2)
+        }
+      }
+      .width('100%')
+      .margin({ top: 4 })
+
+      Row() {
+        Text(Ranker.detail(c))
+          .fontSize(10)
+          .fontColor(this.txt3())
+        Blank()
+        Text(this.stageText(c))
+          .fontSize(10)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+      .margin({ top: 3 })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(14)
+    .backgroundColor(this.cardBg())
+    .borderRadius(14)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 10 })
+  }
+
+  // ---------- 卡片：优选模式 ----------
+  @Builder CardMode() {
+    Column() {
+      Row() {
+        Text('优选模式')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text(this.exMode ? '收起' : '展开')
+          .fontSize(11)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .onClick(() => {
+        this.exMode = !this.exMode;
+      })
+
+      if (this.exMode) {
+        Column() {
+          Row() {
+            Text('快速扫描')
+              .fontSize(13)
+              .fontColor(this.enableDomain ? this.txt2() : '#FFFFFF')
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .height(38)
+              .borderRadius(10)
+              .backgroundColor(this.enableDomain ? this.soft() : ACCENT)
+              .onClick(() => {
+                this.enableDomain = false;
+              })
+            Text('精准优选')
+              .fontSize(13)
+              .fontColor(this.enableDomain ? '#FFFFFF' : this.txt2())
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .height(38)
+              .borderRadius(10)
+              .backgroundColor(this.enableDomain ? ACCENT : this.soft())
+              .margin({ left: 10 })
+              .onClick(() => {
+                this.enableDomain = true;
+              })
+          }
+          .width('100%')
+
+          Text(this.enableDomain
+            ? '四阶段：TCP 延迟 → trace 探针 → 测速 → 你的域名端到端细测，并按延迟/速度加权排名'
+            : '三阶段：TCP 延迟 → trace 探针 → （可选）测速，不绑定你的域名')
+            .fontSize(11)
+            .fontColor(this.txt3())
+            .margin({ top: 10 })
+            .width('100%')
+
+          if (this.enableDomain) {
+            Text('提示：换 Wi-Fi、切移动数据或网络明显变化后，建议重新优选。')
+              .fontSize(11)
+              .fontColor(SNI_C)
+              .margin({ top: 8 })
+              .width('100%')
+          }
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }
+
+  // ---------- 卡片：域名 ----------
+  @Builder CardDomain() {
+    Column() {
+      Row() {
+        Text('你的域名')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.enableDomain })
+          .selectedColor(ACCENT)
+          .onChange((on: boolean) => {
+            this.enableDomain = on;
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 6 })
+
+      if (this.exDomain) {
+        Column() {
+          Text('只有真正能为你这个域名提供服务的节点才会被选中（SNI 与 Host 都使用你的域名）。')
+            .fontSize(11)
+            .fontColor(this.txt3())
+            .width('100%')
+
+          Row() {
+            TextInput({ text: this.domain, placeholder: 'cdn.example.com' })
+              .layoutWeight(1)
+              .height(40)
+              .fontSize(13)
+              .fontColor(this.txt())
+              .placeholderColor(this.txt3())
+              .backgroundColor(this.soft())
+              .borderRadius(10)
+              .onChange((v: string) => {
+                this.domain = v;
+              })
+            Button(this.resolving ? '…' : '解析')
+              .height(40)
+              .width(62)
+              .fontSize(12)
+              .fontColor('#FFFFFF')
+              .backgroundColor(ACCENT_2)
+              .borderRadius(10)
+              .margin({ left: 8 })
+              .enabled(!this.resolving)
+              .onClick(() => {
+                this.doResolve();
+              })
+          }
+          .width('100%')
+          .margin({ top: 10 })
+
+          if (this.domainInfoText.length > 0) {
+            Text(this.domainInfoText)
+              .fontSize(11)
+              .fontColor(this.txt2())
+              .margin({ top: 8 })
+              .width('100%')
+          }
+
+          Row() {
+            Text('细测轮数')
+              .fontSize(12)
+              .fontColor(this.txt2())
+              .width(88)
+            TextInput({ text: this.domainRoundsText })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor(this.txt())
+              .backgroundColor(this.soft())
+              .borderRadius(10)
+              .type(InputType.Number)
+              .onChange((v: string) => {
+                this.domainRoundsText = v;
+              })
+          }
+          .width('100%')
+          .margin({ top: 10 })
+
+          Row() {
+            Text('对照测试数')
+              .fontSize(12)
+              .fontColor(this.txt2())
+              .width(88)
+            TextInput({ text: this.controlTopText })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor(this.txt())
+              .backgroundColor(this.soft())
+              .borderRadius(10)
+              .type(InputType.Number)
+              .onChange((v: string) => {
+                this.controlTopText = v;
+              })
+          }
+          .width('100%')
+          .margin({ top: 8 })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }  // ---------- 卡片：候选来源 ----------
+  @Builder CardSource() {
+    Column() {
+      Row() {
+        Text('候选来源')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text(this.exParam ? '收起' : '展开')
+          .fontSize(11)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .onClick(() => {
+        this.exParam = !this.exParam;
+      })
+
+      if (this.exParam) {
+        Column() {
+          Row() {
+            Text('官方 IP 段')
+              .fontSize(13)
+              .fontColor(this.mode === ScanMode.OFFICIAL ? '#FFFFFF' : this.txt2())
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .height(36)
+              .borderRadius(10)
+              .backgroundColor(this.mode === ScanMode.OFFICIAL ? ACCENT : this.soft())
+              .onClick(() => {
+                this.mode = ScanMode.OFFICIAL;
+              })
+            Text('自定义')
+              .fontSize(13)
+              .fontColor(this.mode === ScanMode.CUSTOM ? '#FFFFFF' : this.txt2())
+              .textAlign(TextAlign.Center)
+              .layoutWeight(1)
+              .height(36)
+              .borderRadius(10)
+              .backgroundColor(this.mode === ScanMode.CUSTOM ? ACCENT : this.soft())
+              .margin({ left: 10 })
+              .onClick(() => {
+                this.mode = ScanMode.CUSTOM;
+              })
+          }
+          .width('100%')
+
+          Row() {
+            Text('IP 版本')
+              .fontSize(12)
+              .fontColor(this.txt2())
+              .width(88)
+            Text('IPv4')
+              .fontSize(12)
+              .fontColor(this.ipVersion === 4 ? '#FFFFFF' : this.txt2())
+              .textAlign(TextAlign.Center)
+              .height(34)
+              .borderRadius(9)
+              .layoutWeight(1)
+              .backgroundColor(this.ipVersion === 4 ? ACCENT : this.soft())
+              .onClick(() => {
+                this.ipVersion = 4;
+              })
+            Text('IPv6')
+              .fontSize(12)
+              .fontColor(this.ipVersion === 6 ? '#FFFFFF' : this.txt2())
+              .textAlign(TextAlign.Center)
+              .height(34)
+              .borderRadius(9)
+              .layoutWeight(1)
+              .margin({ left: 8 })
+              .backgroundColor(this.ipVersion === 6 ? ACCENT : this.soft())
+              .onClick(() => {
+                this.ipVersion = 6;
+              })
+          }
+          .width('100%')
+          .margin({ top: 10 })
+
+          if (this.mode === ScanMode.CUSTOM) {
+            TextArea({ text: this.customText, placeholder: '每行一个：1.2.3.4 或 1.2.3.4:443 或 CIDR' })
+              .width('100%')
+              .height(110)
+              .fontSize(12)
+              .fontColor(this.txt())
+              .placeholderColor(this.txt3())
+              .backgroundColor(this.soft())
+              .borderRadius(10)
+              .margin({ top: 10 })
+              .onChange((v: string) => {
+                this.customText = v;
+              })
+          }
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }
+
+  // ---------- 卡片：扫描参数 ----------
+  @Builder CardBase() {
+    Column() {
+      Row() {
+        Text('扫描参数')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text(this.exStage ? '收起' : '展开')
+          .fontSize(11)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .onClick(() => {
+        this.exStage = !this.exStage;
+      })
+
+      if (this.exStage) {
+        Column() {
+          Row() {
+            Text('端口')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.portText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.portText = v; })
+          }.width('100%')
+
+          Row() {
+            Text('采样数量')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.sampleText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.sampleText = v; })
+          }.width('100%').margin({ top: 8 })
+
+          Row() {
+            Text('TCP 次数')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.tcpPingsText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.tcpPingsText = v; })
+          }.width('100%').margin({ top: 8 })
+
+          Row() {
+            Text('TCP 超时 ms')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.tcpTimeoutText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.tcpTimeoutText = v; })
+          }.width('100%').margin({ top: 8 })
+
+          Row() {
+            Text('丢包率上限')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.lossRateText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10)
+              .onChange((v: string) => { this.lossRateText = v; })
+          }.width('100%').margin({ top: 8 })
+
+          Row() {
+            Text('TCP 并发')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.tcpConcurrencyText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.tcpConcurrencyText = v; })
+          }.width('100%').margin({ top: 8 })
+
+          Row() {
+            Text('第二阶上限')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.stage2LimitText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.stage2LimitText = v; })
+          }.width('100%').margin({ top: 8 })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 16 })
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }
+
+  // ---------- 卡片：trace 探针 ----------
+  @Builder CardTrace() {
+    Column() {
+      Row() {
+        Text('trace 探针')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text('收起').fontSize(11).fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+      Column() {
+        Row() {
+          Text('探针域名')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.traceHost })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10)
+            .onChange((v: string) => { this.traceHost = v; })
+        }.width('100%')
+
+        Row() {
+          Text('探针路径')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.tracePath })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10)
+            .onChange((v: string) => { this.tracePath = v; })
+        }.width('100%').margin({ top: 8 })
+
+        Row() {
+          Text('并发')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.traceConcurrencyText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+            .onChange((v: string) => { this.traceConcurrencyText = v; })
+        }.width('100%').margin({ top: 8 })
+
+        Row() {
+          Text('超时 ms')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.traceTimeoutText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+            .onChange((v: string) => { this.traceTimeoutText = v; })
+        }.width('100%').margin({ top: 8 })
+
+        Row() {
+          Text('第三阶上限')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.stage3LimitText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+            .onChange((v: string) => { this.stage3LimitText = v; })
+        }.width('100%').margin({ top: 8 })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 16 })
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }  // ---------- 卡片：测速与权重 ----------
+  @Builder CardSpeed() {
+    Column() {
+      Row() {
+        Text('下载测速')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.enableSpeed })
+          .selectedColor(ACCENT)
+          .onChange((on: boolean) => {
+            this.enableSpeed = on;
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+      Column() {
+        Text(this.enableSpeed ? '会对通过探针的节点做 4 秒窗口下载测速（含 1 秒预热），速度分并入最终排名。' : '关闭时不测速，最终排名只按延迟。')
+          .fontSize(11)
+          .fontColor(this.txt3())
+          .width('100%')
+
+        if (this.enableSpeed) {
+          Row() {
+            Text('窗口 ms')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.speedWindowText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.speedWindowText = v; })
+          }.width('100%').margin({ top: 10 })
+
+          Row() {
+            Text('预热 ms')
+              .fontSize(12).fontColor(this.txt2()).width(96)
+            TextInput({ text: this.speedWarmupText })
+              .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+              .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+              .onChange((v: string) => { this.speedWarmupText = v; })
+          }.width('100%').margin({ top: 8 })
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 16 })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }
+
+  @Builder CardWeight() {
+    Column() {
+      Row() {
+        Text('评分权重')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text('收起').fontSize(11).fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+      Column() {
+        Row() {
+          Text('延迟权重')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.delayWeightText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10)
+            .onChange((v: string) => { this.delayWeightText = v; })
+        }.width('100%')
+
+        Row() {
+          Text('速度权重')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.speedWeightText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10)
+            .onChange((v: string) => { this.speedWeightText = v; })
+        }.width('100%').margin({ top: 8 })
+
+        Row() {
+          Text('结果上限')
+            .fontSize(12).fontColor(this.txt2()).width(96)
+          TextInput({ text: this.resultLimitText })
+            .layoutWeight(1).height(38).fontSize(13).fontColor(this.txt())
+            .backgroundColor(this.soft()).borderRadius(10).type(InputType.Number)
+            .onChange((v: string) => { this.resultLimitText = v; })
+        }.width('100%').margin({ top: 8 })
+
+        Row() {
+          Button('保存配置')
+            .height(36)
+            .layoutWeight(1)
+            .fontSize(13)
+            .fontColor(this.txt())
+            .backgroundColor(this.soft())
+            .borderRadius(10)
+            .onClick(() => {
+              this.saveAll();
+              this.toast('配置已保存');
+            })
+        }.width('100%').margin({ top: 12 })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, bottom: 16 })
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }
+
+  // ---------- 卡片：运行日志 ----------
+  @Builder CardLog() {
+    Column() {
+      Row() {
+        Text('运行日志')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.txt())
+        Blank()
+        Text(this.exLog ? '收起' : '展开')
+          .fontSize(11)
+          .fontColor(this.txt3())
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .onClick(() => {
+        this.exLog = !this.exLog;
+      })
+
+      if (this.exLog) {
+        Column() {
+          if (this.logs.length === 0) {
+            Text('暂无日志')
+              .fontSize(12)
+              .fontColor(this.txt3())
+              .width('100%')
+          } else {
+            ForEach(this.logs, (line: string, idx: number) => {
+              Text(line)
+                .fontSize(11)
+                .fontColor(this.txt3())
+                .width('100%')
+                .margin({ bottom: 4 })
+                .textAlign(TextAlign.Start)
+            }, (line: string, idx: number) => idx.toString() + '#' + line)
+          }
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.cardBg())
+    .borderRadius(16)
+    .border({ width: 1, color: this.line() })
+    .margin({ bottom: 12 })
+  }}
