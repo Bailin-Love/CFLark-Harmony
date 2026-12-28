@@ -47,11 +47,11 @@ export class FileSaver {
         return '';
       }
       const uri: string = uris[0];
-      const file: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      const file: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(file.fd, content);
+        await fileIo.write(file.fd, content);
       } finally {
-        fileIo.closeSync(file);
+        await fileIo.close(file);
       }
       const path: string = FileSaver.toDisplayPath(uri);
       hilog.info(DOMAIN, TAG, 'picker saved: %{public}s', path);
@@ -65,14 +65,14 @@ export class FileSaver {
     }
 
     // 2. 兜底：直接写公共 Download 目录
-    const downloadPath: string = FileSaver.writeToDownloadDir(name, content);
+    const downloadPath: string = await FileSaver.writeToDownloadDir(name, content);
     if (downloadPath.length > 0) {
       hilog.info(DOMAIN, TAG, 'fallback download saved: %{public}s', downloadPath);
       return downloadPath;
     }
 
     // 3. 最后兜底：应用沙箱，至少不丢数据
-    const sandboxPath: string = FileSaver.writeToSandbox(ctx, name, content);
+    const sandboxPath: string = await FileSaver.writeToSandbox(ctx, name, content);
     if (sandboxPath.length > 0) {
       return '保存失败，已暂存到应用沙箱：' + sandboxPath;
     }
@@ -121,7 +121,7 @@ export class FileSaver {
   }
 
   /** 直接写公共 Download 目录；成功返回完整路径，失败返回空串。 */
-  private static writeToDownloadDir(name: string, content: string): string {
+  private static async writeToDownloadDir(name: string, content: string): Promise<string> {
     let dir: string = '';
     try {
       dir = Environment.getUserDownloadDir();
@@ -132,24 +132,24 @@ export class FileSaver {
       dir = FALLBACK_DOWNLOAD_DIR;
     }
     const path: string = dir + '/' + name;
-    return FileSaver.writeFile(path, content) ? path : '';
+    return await FileSaver.writeFile(path, content) ? path : '';
   }
 
   /** 写应用沙箱 filesDir；成功返回完整路径，失败返回空串。 */
-  private static writeToSandbox(ctx: common.UIAbilityContext, name: string, content: string): string {
+  private static async writeToSandbox(ctx: common.UIAbilityContext, name: string, content: string): Promise<string> {
     const path: string = ctx.filesDir + '/' + name;
-    return FileSaver.writeFile(path, content) ? path : '';
+    return await FileSaver.writeFile(path, content) ? path : '';
   }
 
   /** 覆盖写入一个 UTF-8 文本文件。 */
-  private static writeFile(path: string, content: string): boolean {
+  private static async writeFile(path: string, content: string): Promise<boolean> {
     try {
-      const file: fileIo.File = fileIo.openSync(path,
+      const file: fileIo.File = await fileIo.open(path,
         fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
       try {
-        fileIo.writeSync(file.fd, content);
+        await fileIo.write(file.fd, content);
       } finally {
-        fileIo.closeSync(file);
+        await fileIo.close(file);
       }
       return true;
     } catch (e) {
