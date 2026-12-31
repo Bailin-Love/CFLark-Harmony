@@ -35,7 +35,7 @@
 | 项 | 值 |
 | --- | --- |
 | 构建方式 | `devecocli build`（直接调 `hvigorw` 会报 `DEVECO_SDK_HOME` 错误） |
-| debug HAP | `devecocli build --build-mode debug` → `entry/build/default/outputs/default/entry-default-signed.hap`，8,746,867 B（2026-12-31 22:28 构建） |
+| debug HAP | `devecocli build --build-mode debug` → `entry/build/default/outputs/default/entry-default-signed.hap`，8,746,865 B（2026-12-31 22:29 构建；release 构建前请先单独构建 debug，避免产物被覆盖） |
 | release App Pack | `devecocli build --build-mode release --assemble-type assembleApp` → `build/outputs/default/CFLark-Harmony-default-signed.app`，6,801,408 B（2026-12-31 22:28 构建） |
 
 > 字节数随每次构建浮动，以实际产物为准。
