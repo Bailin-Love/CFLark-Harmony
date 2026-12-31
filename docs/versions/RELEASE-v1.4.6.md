@@ -28,15 +28,15 @@
 
 | 设备 | 形态 | 结果 |
 | --- | --- | --- |
-| 平板真机 平板真机 | 2800×1840 | 通过：延迟走势图倒置、历史详情成功率与有效速度、扫描页进度条（待开始/筛选中/已停止/已完成）、采样 0 在 IPv4/IPv6 下均生成 50000 个候选、IPv6 采样 3000 首轮通过 99 且测速 2/2 达标、IPv6 采样 7000 首轮通过 63（域名检测 61/63 可达，数据中心按域名响应校正为 FRA） |
+| 平板真机（2800×1840） | 2800×1840 | 通过：延迟走势图倒置、历史详情成功率与有效速度、扫描页进度条（待开始/筛选中/已停止/已完成）、采样 0 在 IPv4/IPv6 下均生成 50000 个候选、IPv6 采样 3000 首轮通过 99 且测速 2/2 达标、IPv6 采样 7000 首轮通过 63（域名检测 61/63 可达，数据中心按域名响应校正为 FRA） |
 
 ## 构建与产物
 
 | 项 | 值 |
 | --- | --- |
 | 构建方式 | `devecocli build`（直接调 `hvigorw` 会报 `DEVECO_SDK_HOME` 错误） |
-| debug HAP | `devecocli build --build-mode debug` → `entry/build/default/outputs/default/entry-default-signed.hap`，8,746,865 B（2026-12-31 22:29 构建；release 构建前请先单独构建 debug，避免产物被覆盖） |
-| release App Pack | `devecocli build --build-mode release --assemble-type assembleApp` → `build/outputs/default/CFLark-Harmony-default-signed.app`，6,801,408 B（2026-12-31 22:28 构建） |
+| debug HAP | `devecocli build --build-mode debug` → `entry/build/default/outputs/default/entry-default-unsigned.hap`，8,697,217 B（发布资产 `CFLark-Harmony-1.4.6-debug.hap`；release 构建前请先单独构建 debug，避免产物被覆盖） |
+| release App Pack | `devecocli build --build-mode release --assemble-type assembleApp` → `build/outputs/default/CFLark-Harmony-default-unsigned.app`，6,786,225 B（发布资产 `CFLark-Harmony-1.4.6-app-release.app.hap`） |
 
 > 字节数随每次构建浮动，以实际产物为准。
 
@@ -49,5 +49,5 @@
 ## 未验证 / 已知限制
 
 - 采样 0 的 50000 个候选只验证了生成与进度显示，完整跑完 50000 个未在本轮执行（设备上仅确认 50000 生成并跑到 3009/50000 后手动停止）。
-- 手机形态本轮未验证，真机验证均在平板 平板真机 上完成。
+- 手机形态本轮未验证，真机验证均在平板设备上完成。
 - 数据中心（colo）来自节点路径上某个端点的瞬时响应（第一轮 speed trace + 域名检测的 cf-ray），同一 IP 在不同时间或网络路径下可能落到不同机房。

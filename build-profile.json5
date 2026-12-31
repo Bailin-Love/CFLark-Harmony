@@ -1,6 +1,6 @@
 {
   app: {
-        products: [
+    products: [
       {
         name: 'default',
         targetSdkVersion: '26.0.0',

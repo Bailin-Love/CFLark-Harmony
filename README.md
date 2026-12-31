@@ -101,14 +101,12 @@ hdc install CFLark-Harmony-1.4.6-debug.hap
 # 1. 安装依赖
 ohpm install
 
-# 2. 用 DevEco Studio 打开工程，或在工程根目录构建
-hvigor assembleHap --mode module -p product=default
-
-# 3. 命令行（若已安装 devecocli）
-devecocli build --build-mode release
+# 2. 用 devecocli 构建（直接调 hvigorw 可能报 DEVECO_SDK_HOME 错误）
+devecocli build --build-mode debug
+devecocli build --build-mode release --assemble-type assembleApp
 ```
 
-> 工程内的 `AppScope/app.json5` 已包含版本号；构建产物位于 `entry/build/default/outputs/default/`。
+> 工程内的 `AppScope/app.json5` 已包含版本号。**发布必须使用未签名产物**：debug 取 `entry/build/default/outputs/default/entry-default-unsigned.hap`，App Pack 取 `build/outputs/default/CFLark-Harmony-default-unsigned.app`；不要发布 `*-signed.*`。本仓库的 `build-profile.json5` 不含本机签名配置，若本地需要签名调试请在仓库外自行配置，切勿提交。发布前请按 [发布前检查清单](docs/RELEASE_CHECKLIST.md) 完成脱敏检查。
 
 ## 开发者文档
 
@@ -118,7 +116,7 @@ devecocli build --build-mode release
 
 - 应用不收集、不上传任何用户数据到第三方服务器；所有扫描与测速请求均由本机直连 Cloudflare 完成。
 - 订阅上传所需的域名、密码、API Token 仅保存在本机 Preferences 中，不会发送到除 edgetunnel 服务端 / Cloudflare API 之外的任何地方。
-- 源码中不包含任何签名证书、私钥、Token 等敏感文件；`.gitignore` 已排除证书与本地配置。
+- 源码发布前会移除本机签名配置、设备序列号等个人信息；`build-profile.json5` 不含证书、私钥字段，安装包只发布未签名版本，发布前按清单检查。
 
 ## 免责声明
 
@@ -131,4 +129,3 @@ devecocli build --build-mode release
 ## 许可证
 
 本仓库仅用于学习交流。使用、修改与分发请自行评估风险并遵守相关法律法规。
-
