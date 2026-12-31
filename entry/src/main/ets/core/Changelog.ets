@@ -32,6 +32,42 @@ export interface ChangelogEntry {
 export class Changelog {
   private static readonly DATA: ChangelogEntry[] = [
     {
+      version: '1.4.6',
+      date: '2026-12-31',
+      items: [
+        {
+          kind: ChangeKind.NEW,
+          zh: '采样数 0 改为「全段均匀采样」：不再只从每个网段取 1 个，而是对全部官方网段均匀铺开，目标 50000 个候选——IPv6 全部 633 个 /48 每块 78~79 个，IPv4 全部 4932 个 /24 每块 10~11 个。填大于 0 的采样数时严格按该数量分配（不再向上取整超采），域名解析出的地址优先保留。',
+          en: 'A sample count of 0 now means full-pool uniform sampling: instead of one address per block, candidates spread across every official block toward a 50,000 target — 78–79 for each of the 633 IPv6 /48 blocks and 10–11 for each of the 4,932 IPv4 /24 blocks. A positive sample count is now distributed exactly (no rounding up past the limit), and addresses resolved from the test domain are kept first.'
+        },
+        {
+          kind: ChangeKind.NEW,
+          zh: '扫描页独立进度条：单独显示采样数（或「全部段 50000」）、采样进度 X/Y、通过数和状态——待开始、准备中、筛选中、已完成、已停止。后续质量预检和下载测速进行时也保留这组采样统计，不再被下游阶段的文案覆盖。',
+          en: 'Independent progress strip on Scan: it shows the sample count (or 50,000 for full-pool mode), sampling progress X/Y, the number passed and the scan state — not started, preparing, filtering, completed or stopped. The same sampling figures stay on screen while pre-check and download tests run, instead of being overwritten by later stages.'
+        },
+        {
+          kind: ChangeKind.IMPROVE,
+          zh: '数据中心识别更稳更准：第一轮的数据中心探测改为固定 24 并发的队列，避免高采样时大量请求同时超时；域名端到端检测完成后，用该响应里的 cf-ray 校正节点所属地区，不增加额外请求。',
+          en: 'Steadier, more accurate colo detection: the first-round colo probe now runs through a fixed 24-slot queue, so high sample counts no longer flood requests into timeouts. After the end-to-end domain check, its cf-ray response corrects each node’s region with no extra request.'
+        },
+        {
+          kind: ChangeKind.IMPROVE,
+          zh: '域名端到端检测提前：第一轮通过后、质量预检前就逐节点验证，单节点网络错误自动重试 1 次；遇到 Cloudflare 边缘拒绝（403 / 错误 1034、421）立即淘汰，全部未通过时直接说明域名检测失败、测速未开始，不用等到下载阶段才发现。',
+          en: 'The end-to-end domain check now runs earlier — right after round one, before quality pre-check — with one automatic retry for transient network errors. Nodes rejected by Cloudflare’s edge (403 / error 1034, 421) are dropped immediately, and if none pass the app says the domain check failed and the speed test never started instead of failing later during downloads.'
+        },
+        {
+          kind: ChangeKind.FIX,
+          zh: '域名检测不再放行错误 1034：Cloudflare 返回 403「error code: 1034」表示这个 IP 不为当前域名提供服务，现在会明确判为边缘拒绝并写清原因。',
+          en: 'Domain check no longer lets error 1034 through: a Cloudflare 403 with “error code: 1034” means the IP does not serve that hostname, and is now reported as an edge rejection with the reason.'
+        },
+        {
+          kind: ChangeKind.FIX,
+          zh: '历史记录显示更准确：历史详情与逐轮表格里的「连接失败 X%」改为「连接成功率 Y%」（100% 为绿色），节点卡直接显示有效速度而不是笼统的「测速成功」；历史走势里的延迟图纵轴倒置，低延迟在上、高延迟在下，速度图保持高值在上。',
+          en: 'History reads more accurately: “link failure X%” in run details and the round table is now “success rate Y%” (100% in green), node cards show their effective speed instead of a vague “test succeeded”, and the latency trend chart is inverted so lower latency sits higher while the speed chart keeps higher values on top.'
+        }
+      ]
+    },
+    {
       version: '1.4.5',
       date: '2026-11-14',
       items: [

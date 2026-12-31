@@ -67,14 +67,14 @@ export class HelpText {
           'Full test: round 1 addresses are sorted by latency, lowest first, and only the top N are tested (default 10, range 1-99); the upload count can be limited in Settings - Subscription upload.',
           'Region test: groups by region and speed-tests the few lowest-latency addresses in each region; covers all regions.',
           'Each address is tested {rounds} times and the results averaged; each download window is {window}ms. Keep rounds at 10 or fewer, otherwise the total takes a long time.',
-          'The test domain\'s A (IPv4)/AAAA (IPv6) records are resolved into candidates; when "Domain end-to-end check" is on, each selected node is also validated with this domain before the speed test. Download speed tests always use speed.cloudflare.com.'
+          'The test domain\'s A (IPv4)/AAAA (IPv6) records are resolved into candidates (prioritised when the sample cap applies); when "Domain end-to-end check" is on, every round-1 node is validated with this domain before quality pre-check, so edge rejections (403/1034, 421) are dropped early. Download speed tests always use speed.cloudflare.com.'
         ];
       }
       return [
         '完全测速：第一轮通过的地址按延迟从低到高排序，只测前 N 个（默认 10，范围 1~99）；上传数量可在「设置 → 订阅上传」限制。',
         '地区测速：按地区分组，每个地区各取延迟最低的前几个地址测速；覆盖所有地区。',
         '每个地址测 {rounds} 次取平均，单次下载窗口 {window}ms。建议次数不超过 10，否则总耗时很长。',
-        '测速域名会自动解析 A（IPv4）/AAAA（IPv6）记录并入候选；开启「域名端到端检测」后，正式测速前还会用它逐个验证入选节点。下载测速始终使用 speed.cloudflare.com，与该域名无关。'
+        '测速域名会自动解析 A（IPv4）/AAAA（IPv6）记录并优先并入候选；开启「域名端到端检测」后，第一轮通过、质量预检之前会用该域名逐个验证，边缘拒绝（403/1034、421）的节点提前淘汰。下载测速始终使用 speed.cloudflare.com，与该域名无关。'
       ];
     }
     if (key === HELP_UPLOAD) {
@@ -131,7 +131,7 @@ export class HelpText {
     }
     if (en) {
       return [
-        'Samples: 3000 for both IPv4 and IPv6; if random addresses have a low hit rate, sample domain AAAA records instead.',
+        'Samples: hard cap on candidates generated in this scan for both IPv4 and IPv6 (default 3000); above 0 the candidate count never exceeds it. 0 means full-range even sampling with a target of 50,000: every IPv6 /48 in the pool gets 78–79 random addresses, every IPv4 /24 gets 10–11, and custom/community lines split the target evenly.',
         'Concurrency cap: 150 on phones / 200 on tablets / 300 on computers (this device: {cap}). Values above it are reset to the cap automatically.',
         '{latency}',
         'Each IP gets {ping} TCP samples, keeping the minimum; nodes above the latency cap are dropped. IPv4 and IPv6 share the same cap.',
@@ -141,7 +141,7 @@ export class HelpText {
       ];
     }
     return [
-      '采样数：本次扫描最多生成多少个候选地址，IPv4/IPv6 通用（默认 3000）。填 0 表示采样全部段：官方段库每个 /24（IPv6 每个 /48）各取 1 个，社区与自定义来源每一行各取 1 个，候选量会明显变大，扫描也更久。',
+      '采样数：本次扫描最多生成多少个候选地址，IPv4/IPv6 通用（默认 3000）；填大于 0 时实际候选数不会超过该值。填 0 表示全段均匀采样，目标 50000 个：官方段库的每个 IPv6 /48 各随机取 78~79 个地址、每个 IPv4 /24 各随机取 10~11 个地址，社区与自定义来源按行数平分 50000。候选量明显变大，扫描也更久。',
       '并发上限：手机 150 / 平板 200 / 电脑 300（当前设备 {cap}），超过会自动改回上限。',
       '{latency}',
       '每个 IP 连 {ping} 次 TCP 取最小值；超过延迟上限直接淘汰，IPv4/IPv6 共用同一上限。',

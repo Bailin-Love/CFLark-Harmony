@@ -4,8 +4,8 @@
  * 阶段一「快速筛选」（对应 CloudFlareScan 的 ScanWorker）：
  *   每个候选 IP 连 pingTimes 次 TCP（默认 1 次，间隔 pingIntervalMs），取最小延迟；
  *   最小延迟 >= latencyLimitMs（默认 320ms）或全部失败就淘汰；
- *   通过的再做一次 /cdn-cgi/trace 拿 colo（Host 固定 speed.cloudflare.com）。
- *   为省时间有两个提前结束：首包已低于门槛 60% 直接通过、首次超时直接放弃剩余重试；
+ *   通过的再做一次 /cdn-cgi/trace 拿 colo（Host 固定 speed.cloudflare.com，拿不到 colo 的节点直接淘汰）。
+ *   首次超时直接放弃剩余重试；
  *   丢包率按「真实发出的次数」算分母，未执行的次数不算丢包。
  *
  * 阶段二「测速」（对应 CloudFlareScan 的 SpeedTestWorker）：
@@ -33,6 +33,8 @@ import { Ranker } from './Ranker';
 export const DEFAULT_TRACE_HOST: string = 'speed.cloudflare.com';
 export const DEFAULT_TRACE_PATH: string = '/cdn-cgi/trace';
 export const SPEED_PATH: string = '/__down?bytes=50000000';
+/** 采样数填 0 时的全量目标：覆盖全部段并均匀分配，受输入上限 50000 约束 */
+export const ALL_SAMPLE_TARGET: number = 50000;
 
 /** 进度与结果回调（必须是 class，ArkTS 不接受未标注类型的对象字面量） */
 export class ScanHooks {
@@ -190,27 +192,50 @@ export class Scanner {
   /** 官方 IP 段候选：每个 /24 随机取 1 个，对齐 CFData-WEB 的 getRandomIPv4s */
   static officialCandidates(cfg: ScanConfig): Candidate[] {
     const out: Candidate[] = [];
+    const wantAll: boolean = cfg.sampleCount <= 0;
+    const target: number = wantAll ? ALL_SAMPLE_TARGET : Math.max(0, cfg.sampleCount);
     if (cfg.ipVersion === IpVersion.V6) {
       // 官方 IPv6：优先用社区维护的 /48 池（实测命中率远高于 /32 随机 /48），
       // 池为空时退回官方 /32 段分层采样。
       const usePool: boolean = CF_IPV6_POOL_48.length > 0;
       if (usePool) {
         Scanner.lastLayeredBlock48 = CF_IPV6_POOL_48.length;
-        // 采样数 <= 0：全部 /48 池各取 1 个地址
-        const per: number = cfg.sampleCount <= 0 ? 1
-          : Math.max(1, Math.ceil(cfg.sampleCount / CF_IPV6_POOL_48.length));
-        for (let i = 0; i < CF_IPV6_POOL_48.length; i++) {
-          const ips: string[] = IpUtil.sampleV6Layered(CF_IPV6_POOL_48[i], per);
+        // 按采样数精确分配：base 个/块，余数 rem 随机分给 rem 个不同的 /48。
+        // 旧写法用 ceil 会让每块都取上限，例如 633 个 /48、采样 3000 会生成 3165 个。
+        const blockCount: number = CF_IPV6_POOL_48.length;
+        const order: number[] = [];
+        for (let i = 0; i < blockCount; i++) {
+          order.push(i);
+        }
+        const shuffled: number[] = IpUtil.shuffle<number>(order);
+        const base: number = Math.floor(target / blockCount);
+        const rem: number = target % blockCount;
+        for (let i = 0; i < shuffled.length; i++) {
+          const per: number = base + (i < rem ? 1 : 0);
+          if (per <= 0) {
+            continue;
+          }
+          const ips: string[] = IpUtil.sampleV6Layered(CF_IPV6_POOL_48[shuffled[i]], per);
           for (let j = 0; j < ips.length; j++) {
             out.push(Scanner.makeCandidate(ips[j], cfg.port, 6));
           }
         }
         return out;
       }
-      const per: number = cfg.sampleCount <= 0 ? 1
-        : Math.max(1, Math.ceil(cfg.sampleCount / CF_IPV6_RANGES.length));
-      for (let i = 0; i < CF_IPV6_RANGES.length; i++) {
-        const ips: string[] = IpUtil.sampleV6Layered(CF_IPV6_RANGES[i], per);
+      const rangeCount: number = CF_IPV6_RANGES.length;
+      const order2: number[] = [];
+      for (let i = 0; i < rangeCount; i++) {
+        order2.push(i);
+      }
+      const shuffled2: number[] = IpUtil.shuffle<number>(order2);
+      const base2: number = Math.floor(target / rangeCount);
+      const rem2: number = target % rangeCount;
+      for (let i = 0; i < shuffled2.length; i++) {
+        const per: number = base2 + (i < rem2 ? 1 : 0);
+        if (per <= 0) {
+          continue;
+        }
+        const ips: string[] = IpUtil.sampleV6Layered(CF_IPV6_RANGES[shuffled2[i]], per);
         for (let j = 0; j < ips.length; j++) {
           out.push(Scanner.makeCandidate(ips[j], cfg.port, 6));
         }
@@ -230,12 +255,36 @@ export class Scanner {
       }
     }
     const shuffled: number[] = IpUtil.shuffle<number>(bases);
-    // 采样数 <= 0：全部 /24 各取 1 个
-    const need: number = cfg.sampleCount <= 0 ? shuffled.length : Math.min(cfg.sampleCount, shuffled.length);
-    for (let i = 0; i < need; i++) {
+    // 与 IPv6 相同：把目标数均匀分到全部 /24，每块可放多个地址（上限 254 个可用主机位）。
+    // 采样数 0 = 全量目标 50000：覆盖全部 4932 个 /24，每块随机取 10~11 个不同地址。
+    const rangeCount: number = shuffled.length;
+    if (rangeCount <= 0) {
+      return out;
+    }
+    const basePer: number = Math.floor(target / rangeCount);
+    const rem: number = target % rangeCount;
+    for (let i = 0; i < rangeCount; i++) {
+      const per: number = basePer + (i < rem ? 1 : 0);
+      if (per <= 0) {
+        continue;
+      }
+      const want: number = per > 254 ? 254 : per;
       const base: number = shuffled[i];
-      const off: number = 1 + Math.floor(Math.random() * 254);
-      out.push(Scanner.makeCandidate(IpUtil.intToIpv4((base + off) >>> 0), cfg.port, 4));
+      const pickedOffset: number[] = [];
+      const used: Set<number> = new Set<number>();
+      let guard: number = 0;
+      while (pickedOffset.length < want && guard < want * 20 + 100) {
+        guard++;
+        const off: number = 1 + Math.floor(Math.random() * 254);
+        if (used.has(off)) {
+          continue;
+        }
+        used.add(off);
+        pickedOffset.push(off);
+      }
+      for (let k = 0; k < pickedOffset.length; k++) {
+        out.push(Scanner.makeCandidate(IpUtil.intToIpv4((base + pickedOffset[k]) >>> 0), cfg.port, 4));
+      }
     }
     return out;
   }
@@ -738,8 +787,31 @@ export class Scanner {
     let skipped: number = 0;
     const errSamples: string[] = [];
     const keep: Candidate[] = [];
-    // 延迟达标的 IP 立刻并行去要数据中心，最后统一收尾
-    const coloTasks: Promise<void>[] = [];
+    // 延迟达标的节点交给固定 24 并发的数据中心探测队列：
+    // 以前每个通过节点直接发起无上限并发的 HTTPS trace，高采样时几百个请求互相挤超时，
+    // 大量其实可用的节点因拿不到 colo 被淘汰；现在限制为固定并发，拿不到 colo 仍然淘汰。
+    const coloQueue: Candidate[] = [];
+    let coloClosed: boolean = false;
+    const coloWorkers: Promise<void>[] = [];
+    const coloConc: number = 24;
+    for (let cw = 0; cw < coloConc; cw++) {
+      coloWorkers.push((async (): Promise<void> => {
+        while (true) {
+          if (token.isCancelled()) {
+            return;
+          }
+          const job: Candidate | undefined = coloQueue.shift();
+          if (job !== undefined) {
+            await Scanner.fetchColo(job, cfg);
+            continue;
+          }
+          if (coloClosed) {
+            return;
+          }
+          await Scanner.sleep(10);
+        }
+      })());
+    }
 
     await Scanner.pool<void>(list.length, cfg.scanConcurrency, token, async (index: number): Promise<void> => {
       const c: Candidate = list[index];
@@ -836,7 +908,7 @@ export class Scanner {
       } else {
         c.verdict = Verdict.PASS;
         passed++;
-        coloTasks.push(Scanner.fetchColo(c, cfg));
+        coloQueue.push(c);
       }
       hooks.onSpeedTick(index, c, true);
       done++;
@@ -844,7 +916,8 @@ export class Scanner {
       hooks.onProgress(done, list.length, passed, timeouts + otherErrors + overLimit);
     });
 
-    await Promise.all(coloTasks);
+    coloClosed = true;
+    await Promise.all(coloWorkers);
     // 必须等 colo 全部拿完再筛：拿不到 colo 的节点走不了 HTTPS，
     // 后面下载测速必然失败，效果未知，直接在第一阶段就排除，
     // 不让它进入「筛选」和「测速」两个界面。
@@ -857,13 +930,12 @@ export class Scanner {
     }
     // 质量预检已抽到 Scanner.stagePrecheck：在第一轮结束、正式测速前单独执行，
     // 这样「凑满目标才进测速」「进度/在途数上报」「不误标未检测节点」都能单独控制。
-    const coloOk: number = keep.length;
     const coloDropped: number = Math.max(0, passed - keep.length);
     hooks.onLog('第一阶段完成：候选 ' + list.length.toString() + ' 个；TCP 成功 ' + passed.toString() +
       ' 个（延迟达标）；延迟超限 ' + overLimit.toString() + ' 个；丢包超限 ' + lossFiltered.toString() +
       ' 个；连接超时 ' + timeouts.toString() +
       ' 个；其他错误 ' + otherErrors.toString() + ' 个；取消/未执行 ' + skipped.toString() +
-      ' 个；最终通过 ' + keep.length.toString() + ' 个（拿到 colo ' + coloOk.toString() + ' 个）' +
+      ' 个；最终通过 ' + keep.length.toString() + ' 个（拿到 colo ' + keep.length.toString() + ' 个）' +
       (coloDropped > 0 ? ('，另有 ' + coloDropped.toString() + ' 个无法完成 HTTPS 探测') : ''));
     if (errSamples.length > 0) {
       hooks.onLog('连接错误示例：' + errSamples.join('；'));
@@ -909,15 +981,14 @@ export class Scanner {
     c.traceOk = r.ok;
     c.traceDelayMs = r.ok ? r.totalMs : -1;
     c.httpCode = r.httpCode;
-    c.colo = r.colo;
     if (r.ok && r.colo.length > 0) {
+      c.colo = r.colo;
       c.stage = Stage.COLO;
     } else {
-      // trace 走的是 HTTPS（TLS + HTTP），拿不到 colo 说明这条链路的 TLS/HTTP 层不通。
-      // 这类节点 TCP 能连、但实际服务不可用，下载测速基本必然失败，
-      // 先把原因记下来，结果行能看出「为什么它在未知地区且测速失败」。
-      c.remark = r.httpCode > 0 ? ('HTTPS 探测失败（HTTP ' + r.httpCode.toString() + '）') : 'HTTPS 探测未响应';
-      // 无法完成 HTTPS 探测 = 实际服务不可用，直接淘汰
+      // 拿不到 colo（未知地区/HTTPS 探测失败）不能进入后续筛选和测速流程，直接淘汰。
+      c.colo = '';
+      c.remark = r.ok ? '未获取到数据中心' :
+        (r.httpCode > 0 ? ('HTTPS 探测失败（HTTP ' + r.httpCode.toString() + '）') : 'HTTPS 探测未响应');
       c.verdict = Verdict.FAILED;
     }
   }
@@ -925,24 +996,29 @@ export class Scanner {
   /**
    * 自定义域名端到端检测（可选）：对已经入选的节点逐个用用户域名发起一次
    * HTTPS 请求，DNS 解析强制指向候选 IP，因此同时验证「域名可用」和
-   * 「该 IP 能承载这个域名」。拿到任意 HTTP 状态码都算可达（403/404/429/500
-   * 也说明 TCP + TLS + Host 链路已经抵达 Cloudflare 边缘），只有网络错误或超时才淘汰。
+   * 「该 IP 能承载这个域名」。
    *
-   * 唯一例外是 421 Misdirected Request：它的语义正是「这台服务器不为该 SNI 服务」，
-   * 说明域名并没有挂到这个 Cloudflare 边缘上，必须判失败，否则会掩盖真实的配置问题。
+   * 不把「有 HTTP 状态码」一律当可达，有两类必须判失败：
+   * 1) 421 Misdirected Request：这台服务器不为该 SNI 服务，域名没挂到这个边缘；
+   * 2) 403 + error code: 1034（Edge IP Validation / EIV）：Cloudflare 边缘明确拒绝
+   *    为该域名提供服务（常见于 2400:cb00:2049:... 等地址段）。这类 IP 能测通延迟、
+   *    甚至下载测速成功，但实际代理请求必然 403，必须在端到端检测就淘汰。
    */
-  private static async domainCheckTargets(cfg: ScanConfig, targets: Candidate[],
+  static async domainCheckTargets(cfg: ScanConfig, targets: Candidate[],
     hooks: ScanHooks, token: CancellationToken): Promise<Candidate[]> {
     const host: string = cfg.domain;
-    const conc: number = 4;
+    // 域名检测每个请求独立建会话、finally 里关闭，不占用测速连接；
+    // 24 并发在 1024 会话上限内，且较原来的 4 并发把全量校验耗时降到约 1/6。
+    const conc: number = 24;
     const passed: boolean[] = [];
     for (let i = 0; i < targets.length; i++) {
       passed.push(false);
     }
     let done: number = 0;
     let okCount: number = 0;
-    hooks.onPhase(2, '第二阶段 · 域名端到端检测（' + host + '，' + targets.length.toString() + ' 个地址）');
-    hooks.onLog('域名端到端检测：' + host + '，只检查已入选的 ' + targets.length.toString() + ' 个地址');
+    hooks.onPhase(2, '质量预检前 · 域名端到端检测（' + host + '，' + targets.length.toString() + ' 个地址）');
+    hooks.onLog('域名端到端检测：' + host + '，对第一轮通过的 ' + targets.length.toString() +
+      ' 个地址逐个校验（并发 ' + conc.toString() + '，网络失败重试 1 次）');
     await Scanner.pool<void>(targets.length, conc, token, async (index: number): Promise<void> => {
       const c: Candidate = targets[index];
       const t: TraceTarget = {
@@ -952,15 +1028,29 @@ export class Scanner {
         path: '/',
         timeoutMs: Math.max(3000, cfg.traceTimeoutMs)
       };
-      const r: TraceResult = await TraceProbe.request(t);
-      // 421 例外：它表示「这台边缘不为该 SNI 服务」，等于域名没挂上来。
-      const ok: boolean = r.httpCode > 0 && r.httpCode !== 421;
+      let r: TraceResult = await TraceProbe.request(t);
+      // 高并发下偶发连接超时不应直接误杀可用节点：仅对「没拿到 HTTP 响应」的网络错误重试一次，
+      // 403/1034（EIV）与 421 是确定性的边缘拒绝，不重试。
+      if (!token.isCancelled() && r.httpCode <= 0) {
+        r = await TraceProbe.request(t);
+      }
+      // 421 = 该边缘不为这个 SNI 服务；edgeEiv = 403/1034 边缘校验拒绝。
+      const ok: boolean = r.httpCode > 0 && r.httpCode !== 421 && !r.edgeEiv;
       if (ok) {
         passed[index] = true;
         okCount++;
+        // 数据中心以「用户域名」这次响应的 cf-ray 为准：与实际的代理域名走同一条
+        // 路由/同一台边缘（TraceProbe 在无 colo 正文时会从 cf-ray 头提取），比上一次
+        // 单独探测 speed.cloudflare.com 更贴近节点真实落点；响应里拿不到 colo 时保留
+        // 第一轮已识别出的 colo，不因此改动首轮通过/淘汰口径。
+        if (r.colo.length > 0) {
+          c.colo = r.colo.toUpperCase();
+        }
       } else {
         c.verdict = Verdict.FAILED;
-        c.remark = r.httpCode === 421 ? '域名未被该节点承载（HTTP 421）' : '域名端到端不通';
+        c.remark = r.edgeEiv
+          ? 'Cloudflare 边缘拒绝（1034 该 IP 不为域名服务）'
+          : (r.httpCode === 421 ? '域名未被该节点承载（HTTP 421）' : '域名端到端不通');
         c.failReason = 'domain';
       }
       done++;
@@ -974,7 +1064,8 @@ export class Scanner {
         out.push(targets[i]);
       }
     }
-    hooks.onLog('域名端到端检测完成：' + targets.length.toString() + ' 个中 ' + okCount.toString() + ' 个可达');
+    hooks.onLog('域名端到端检测完成：' + targets.length.toString() + ' 个中 ' + okCount.toString() +
+      ' 个可达，' + (targets.length - okCount).toString() + ' 个淘汰');
     return out;
   }
 
@@ -1033,29 +1124,9 @@ export class Scanner {
       hooks.onLog('按延迟从低到高，只测前 ' + cap.toString() + ' 个地址');
     }
     let targets: Candidate[] = pool.slice(0, cap);
-    // 域名端到端检测只对「已经入选」的节点各做一次：不提前检查全部候选，
-    // 也不在后续阶段重复请求。开关与有效域名必须同时满足。
-    if (cfg.domainCheck && !DnsService.isValidDomain(cfg.domain)) {
-      hooks.onLog('已开启域名端到端检测，但未填写有效域名：本次不执行（CF 官方测速不受影响）');
-    }
-    if (cfg.domainCheck && DnsService.isValidDomain(cfg.domain) && targets.length > 0) {
-      targets = await Scanner.domainCheckTargets(cfg, targets, hooks, token);
-      if (targets.length === 0) {
-        hooks.onLog('域名端到端检测：' + cfg.domain + ' 在入选节点上全部失败，本轮没有可测速的地址');
-        // 明确告诉 UI「这是检测失败，不是测速完成」，并给出下一步能做什么。
-        // workers.dev 单独给一条说明：这类域名在部分网络下会被 DNS 污染 + SNI 阻断，
-        // 而「解析测试」只做 DNS（不走 TCP/TLS），所以能解析出地址并不代表连得上。
-        const isWorkers: boolean = cfg.domain.toLowerCase().indexOf('.workers.dev') >= 0;
-        hooks.onAborted(
-          '域名端到端检测失败：' + cfg.domain + ' 在第一阶段入选的节点上全部不可达，下载测速没有开始',
-          isWorkers
-            ? '当前测速域名无法完成端到端连接。若使用 workers.dev 域名，可能受到当前网络环境限制（解析能拿到地址，但 TLS 握手被中断），' +
-              '建议更换为 speed.cloudflare.com 或留空后重试；也可以关闭「域名端到端检测」直接测速。'
-            : '可关闭「域名端到端检测」开关，再到「筛选」页点「开始测速」——第一阶段结果已保留，不会再跑一遍延迟筛选；' +
-              '或检查该域名是否已正确托管在 Cloudflare');
-        return;
-      }
-    }
+    // 域名端到端检测已在 Index.runPrecheck 的质量预检之前完成：
+    // 第一轮通过的全部候选都先过一遍域名校验，避免下载测速跑完才淘汰；
+    // 这里不再重复请求。
     hooks.onSpeedInit(targets);
     // 下载测速固定走 speed.cloudflare.com 的 /__down 端点：用户自己的域名一般没有这个路径，
     // 绑上去只会 404，表现就是「只显示延迟、没有 MB/s」。域名只用于可用性校验，不参与测速下载。
@@ -1213,10 +1284,13 @@ export class Scanner {
       list = Scanner.officialCandidates(cfg);
       if (cfg.ipVersion === IpVersion.V6) {
         hooks.onLog('候选来源：官方 IP 段（IPv6 社区 /48 池共 ' +
-          Scanner.lastLayeredBlock48.toString() + ' 个 /48），生成 ' + list.length.toString() + ' 个');
+          Scanner.lastLayeredBlock48.toString() + ' 个 /48，' +
+          (cfg.sampleCount <= 0 ? ('全量采样目标 ' + ALL_SAMPLE_TARGET.toString() + ' 个、全部 /48 均匀分配') :
+            ('采样目标 ' + cfg.sampleCount.toString() + ' 个')) + '），生成 ' + list.length.toString() + ' 个');
       } else {
         hooks.onLog('候选来源：官方 IP 段（IPv4 按 /24 分层' +
-        (cfg.sampleCount <= 0 ? '，采样全部段' : '') + '），生成 ' + list.length.toString() + ' 个');
+          (cfg.sampleCount <= 0 ? ('，全量采样目标 ' + ALL_SAMPLE_TARGET.toString() + ' 个、全部 /24 均匀分配') : '') +
+          '），生成 ' + list.length.toString() + ' 个');
       }
     } else {
       let entries: number = 0;
@@ -1234,11 +1308,13 @@ export class Scanner {
       const scanText: string = (!wantAll && entries > cfg.sampleCount)
         ? Scanner.pickLines(cfg.customText, cfg.sampleCount)
         : cfg.customText;
-      const perCidr: number = wantAll ? 1 : Math.max(1, Math.ceil(cfg.sampleCount / Math.max(1, picked)));
+      const targetCount: number = wantAll ? ALL_SAMPLE_TARGET : cfg.sampleCount;
+      const perCidr: number = Math.max(1, Math.ceil(targetCount / Math.max(1, picked)));
       list = Scanner.customCandidates(scanText, cfg.port, perCidr);
       const srcLabel: string = cfg.sourceGroupName.length > 0 ? '「' + cfg.sourceGroupName + '」' : '';
       hooks.onLog('候选来源：自定义分组' + srcLabel + '（' + entries.toString() + ' 行' +
-        (wantAll ? '，采样全部段' : (picked < entries ? '，随机取样 ' + picked.toString() + ' 行' : '')) +
+        (wantAll ? ('，全量采样目标 ' + ALL_SAMPLE_TARGET.toString() + ' 个') :
+          (picked < entries ? '，随机取样 ' + picked.toString() + ' 行' : '')) +
         '，每条采 ' + perCidr.toString() + '），解析出 ' + list.length.toString() + ' 个');
     }
     list = Scanner.dedupe(list);
@@ -1272,9 +1348,10 @@ export class Scanner {
         }
         if (seeds.length > 0) {
           const extra: Candidate[] = Scanner.customCandidates(seeds.join('\n'), cfg.port, 1);
-          list = Scanner.dedupe(list.concat(extra));
+          // 域名解析出的可用地址排在前面：采样上限截断时优先占用名额，避免被随机地址挤掉
+          list = Scanner.dedupe(extra.concat(list));
           hooks.onLog('域名采样：' + seedDomain + ' 解析到 ' + seeds.length.toString() +
-            ' 个地址，已并入候选（保留随机地址）');
+            ' 个地址，已优先并入候选（保留随机地址）');
         } else {
           hooks.onLog('域名采样：' + seedDomain + ' 无匹配记录（A/AAAA），继续用随机地址');
         }
@@ -1294,6 +1371,14 @@ export class Scanner {
     if (list.length === 0) {
       hooks.onLog('没有可用候选');
       return [];
+    }
+    // 采样数是「最多生成多少个候选」的硬上限：自定义多行 CIDR、域名采样并入后
+    // 都可能略超，统一在这里截断；域名采样排在最前，优先保留。
+    const beforeTrim: number = list.length;
+    if (cfg.sampleCount > 0 && list.length > cfg.sampleCount) {
+      list = list.slice(0, cfg.sampleCount);
+      hooks.onLog('采样上限：生成 ' + beforeTrim.toString() + ' 个候选，超过采样数 ' +
+        cfg.sampleCount.toString() + '，已截断为 ' + list.length.toString() + ' 个');
     }
     if (cfg.ipVersion === IpVersion.V6) {
       const envOk: boolean = await Scanner.checkV6Env();

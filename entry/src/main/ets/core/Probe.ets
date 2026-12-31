@@ -62,6 +62,8 @@ export interface TraceResult {
   httpCode: number;
   colo: string;
   coloFromRay: boolean;
+  /** Cloudflare 边缘 IP 校验拒绝（403 + error code: 1034 / EIV） */
+  edgeEiv: boolean;
   errorCode: number;
   errorMsg: string;
 }
@@ -225,7 +227,7 @@ export class TraceProbe {
     const fail = (code: number, msg: string): TraceResult => {
       const r: TraceResult = {
         ok: false, tcpMs: -1, tlsMs: -1, ttfbMs: -1, totalMs: -1,
-        httpCode: 0, colo: '', coloFromRay: false, errorCode: code, errorMsg: msg
+        httpCode: 0, colo: '', coloFromRay: false, edgeEiv: false, errorCode: code, errorMsg: msg
       };
       return r;
     };
@@ -295,15 +297,22 @@ export class TraceProbe {
         ttfbMs = ti.startTransferTimeMs - ti.preTransferTimeMs;
         totalMs = ti.totalTimeMs;
       }
+      // Edge IP Validation：CF 边缘收到请求但拒绝为该域名服务（错误码 1034），
+      // 属于「域名端到端不通」，不能被当成 HTTP 可达。
+      const eiv: boolean = code === 403 && body.indexOf('error code: 1034') >= 0;
       const ok: boolean = (code >= 200 && code < 400 && colo.length > 0);
       const r: TraceResult = {
         ok: ok, tcpMs: tcpMs, tlsMs: tlsMs, ttfbMs: ttfbMs, totalMs: totalMs,
-        httpCode: code, colo: colo, coloFromRay: fromRay, errorCode: ok ? 0 : -100, errorMsg: ok ? '' : ''
+        httpCode: code, colo: colo, coloFromRay: fromRay, edgeEiv: eiv,
+        errorCode: ok ? 0 : -100, errorMsg: ok ? '' : ''
       };
       if (!ok) {
         if (code >= 200 && code < 400 && colo.length === 0) {
           r.errorCode = -100;
           r.errorMsg = '响应里没有 colo';
+        } else if (eiv) {
+          r.errorCode = 1034;
+          r.errorMsg = 'Cloudflare 边缘拒绝（错误 1034：该 IP 不为这个域名提供服务）';
         } else if (code === 403) {
           r.errorCode = 403;
           r.errorMsg = '403（该 IP 不对这个域名提供服务）';

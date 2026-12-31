@@ -130,6 +130,9 @@ struct Index {
   private totalRaw: number = 0;
   private passedRaw: number = 0;
   private failedRaw: number = 0;
+  private scanDoneRaw: number = 0;
+  private scanTotalRaw: number = 0;
+  private scanPassedRaw: number = 0;
   private progTimer: number = -1;
   private logBuf: string[] = [];
   private logTimer: number = -1;
@@ -200,6 +203,14 @@ struct Index {
   @State total: number = 0;
   @State passed: number = 0;
   @State failed: number = 0;
+  // 扫描页独立进度：域名检测、质量预检、测速都会复用 done/total，
+  // 不能拿共享计数来渲染第一轮筛选（否则进度条会被后续阶段的数字顶掉）。
+  @State scanDone: number = 0;
+  @State scanTotal: number = 0;
+  @State scanPassed: number = 0;
+  @State scanStopped: boolean = false;
+  /** 最近一次扫描实际使用的采样数；-1 表示尚未开始过扫描 */
+  @State scanSample: number = -1;
   @State logs: string[] = [];
   @State results: Candidate[] = [];
   /** 第一轮（ping + colo）通过的节点，按延迟升序 */
@@ -1142,7 +1153,7 @@ struct Index {
       mode: this.mode === ScanMode.CUSTOM ? ScanMode.CUSTOM : ScanMode.OFFICIAL,
       ipVersion: this.ipVersion === IpVersion.V6 ? IpVersion.V6 : IpVersion.V4,
       port: this.port,
-      // 0 = 不抽样，直接把全部段各取 1 个地址（社区段库 / 官方段库全量候选）
+    // 0 = 全段均匀采样 50000 个地址（全部 /48 与 /24 都覆盖，每段分配多个地址）
       sampleCount: Math.min(50000, Math.max(0, this.intOf(this.sampleText, d.sampleCount))),
       customText: this.customText,
       // 记录当前分组，仅用于扫描日志/诊断；真正的候选文本是 customText（由 Sources.compile 生成）
@@ -1310,6 +1321,9 @@ struct Index {
       this.total = this.totalRaw;
       this.passed = this.passedRaw;
       this.failed = this.failedRaw;
+      this.scanDone = this.scanDoneRaw;
+      this.scanTotal = this.scanTotalRaw;
+      this.scanPassed = this.scanPassedRaw;
     }, 80);
   }
 
@@ -1439,6 +1453,14 @@ struct Index {
     this.totalRaw = 0;
     this.passedRaw = 0;
     this.failedRaw = 0;
+    this.scanDone = 0;
+    this.scanTotal = 0;
+    this.scanPassed = 0;
+    this.scanStopped = false;
+    this.scanSample = c.sampleCount;
+    this.scanDoneRaw = 0;
+    this.scanTotalRaw = 0;
+    this.scanPassedRaw = 0;
     this.logs = [];
     this.logBuf = [];
     this.phaseText = this.t('准备中', 'Preparing');
@@ -1459,6 +1481,9 @@ struct Index {
       this.totalRaw = total;
       this.passedRaw = passed;
       this.failedRaw = failed;
+      this.scanDoneRaw = done;
+      this.scanTotalRaw = total;
+      this.scanPassedRaw = passed;
       this.scheduleProgressSync();
     };
     hooks.onResult = (list: Candidate[]) => {
@@ -1491,6 +1516,8 @@ struct Index {
       this.results = list;
       this.phaseText = this.t('第一轮完成', 'Round 1 complete');
       this.splitResults(list);
+      this.scanPassedRaw = this.pingList.length;
+      this.scanPassed = this.pingList.length;
       if (this.pingList.length === 0) {
         // 一个都没通过：明确告诉用户，而不是给一片空白
         const v6: boolean = c.ipVersion === IpVersion.V6;
@@ -1537,6 +1564,7 @@ struct Index {
       });
     }).catch((e: BusinessError) => {
       this.scanning = false;
+      this.scanStopped = true;
       this.phaseText = this.t('出错', 'Error');
       AppBackground.release('scan');
       this.addLog(this.t('扫描异常：', 'Scan error: ') + e.message);
@@ -1578,6 +1606,7 @@ struct Index {
     this.pcMsg = this.t('正在按延迟从低到高检测合格速度…', 'Checking minimum speed in ascending latency order…');
     this.phaseText = this.t('质量预检', 'Quality pre-check');
     const alive = (): boolean => gen === this.scanGen && !myToken.isCancelled();
+    let inDomainGate: boolean = false;
     const hooks: ScanHooks = new ScanHooks();
     hooks.onPhase = (phase: number, text: string) => {
       if (alive()) {
@@ -1595,6 +1624,13 @@ struct Index {
       }
       this.doneRaw = done;
       this.totalRaw = total;
+      if (inDomainGate) {
+        this.pcChecked = done;
+        this.pcCandidates = total;
+        this.pcQualified = passed;
+        this.pcMsg = this.t('域名端到端检测 ', 'Domain end-to-end check ') + done.toString() + ' / ' +
+          total.toString() + this.t(' · 可达 ', ' · reachable ') + passed.toString();
+      }
       this.scheduleProgressSync();
     };
     hooks.onPrecheckStart = (target: number, candidates: number) => {
@@ -1634,6 +1670,65 @@ struct Index {
       this.addLog(text);
     };
     try {
+      // 域名端到端检测前置到质量预检之前：第一轮通过的全部候选都先过一遍
+      // （403/1034 边缘拒绝、421、域名不通在这里淘汰），不再等下载测速跑完才发现不可用。
+      const hasValidDomain: boolean = DnsService.isValidDomain(c.domain);
+      if (c.domainCheck && !hasValidDomain) {
+        this.addLog(this.t('已开启域名端到端检测，但未填写有效域名：本次不执行（CF 官方测速不受影响）',
+          'Domain end-to-end check is on but no valid domain is set: skipped (the CF speed test itself is unaffected)'));
+      }
+      if (c.domainCheck && hasValidDomain && this.pingList.length > 0) {
+        const beforeGate: number = this.pingList.length;
+        inDomainGate = true;
+        this.pcTarget = 0;
+        this.pcChecked = 0;
+        this.pcQualified = 0;
+        this.pcCandidates = beforeGate;
+        this.pcMsg = this.t('正在进行域名端到端检测（', 'Running domain end-to-end check (') + beforeGate.toString() +
+          this.t(' 个第一轮通过节点）…', ' round-1 nodes)…');
+        const gated: Candidate[] = await Scanner.domainCheckTargets(c, this.pingList.slice(), hooks, myToken);
+        inDomainGate = false;
+        if (!alive()) {
+          this.precheckActive = false;
+          return;
+        }
+        if (gated.length === 0) {
+          // 保留第一轮结果（对象上已标记 FAILED 并写明原因），关闭域名检测后可直接重新点「开始测速」
+          this.precheckActive = false;
+          this.precheckDone = false;
+          this.pcFailed = true;
+          this.taskKind = 0;
+          this.scanning = false;
+          this.pcChecked = beforeGate;
+          this.pcCandidates = beforeGate;
+          this.pcQualified = 0;
+          this.pcTarget = 0;
+          this.pcMsg = this.t('域名端到端检测失败：', 'Domain end-to-end check failed: ') + beforeGate.toString() +
+            this.t(' 个第一轮通过节点全部不可达，质量预检和下载测速未开始；请检查测速域名，或关闭该检测后重新点「开始测速」',
+              ' round-1 nodes are all unreachable; quality pre-check and download speed test did not start; check the domain or turn the check off and tap "Start speed test" again');
+          this.phaseText = this.t('域名检测失败 · 测速未开始', 'Domain check failed; speed test not started');
+          const isWorkers: boolean = c.domain.toLowerCase().indexOf('.workers.dev') >= 0;
+          const hint: string = isWorkers
+            ? this.t('当前测速域名无法完成端到端连接。若使用 workers.dev 域名，可能受到当前网络环境限制（解析能拿到地址，但 TLS 握手被中断），建议更换为 speed.cloudflare.com 或留空后重试；也可以关闭「域名端到端检测」后重试。',
+              'This test domain cannot complete an end-to-end connection. A workers.dev domain may be blocked by the current network (DNS resolves but TLS fails); try speed.cloudflare.com or leave it empty, or turn off "Domain end-to-end check" and retry.')
+            : this.t('可关闭「域名端到端检测」开关，再到「筛选」页点「开始测速」——第一阶段结果已保留，不会重跑延迟筛选；或检查该域名是否已正确托管在 Cloudflare。',
+              'Turn off "Domain end-to-end check" and tap "Start speed test" on the Filter tab; round-1 results are kept and the latency scan will not rerun. Or verify the domain is correctly hosted on Cloudflare.');
+          this.addLog(this.t('域名端到端检测：', 'Domain end-to-end check: ') + c.domain +
+            this.t(' 在 ', ' failed on all ') + beforeGate.toString() +
+            this.t(' 个第一轮通过节点上全部失败，本轮没有进入质量预检', ' round-1 nodes; quality pre-check did not start'));
+          this.addLog(this.t('建议：', 'Suggestion: ') + hint);
+          this.curTab = 1;
+          AppBackground.release('scan');
+          return;
+        }
+        this.pingList = gated.slice();
+        this.buildGroups(this.pingList);
+        this.pcChecked = 0;
+        this.pcQualified = 0;
+        this.pcCandidates = this.pingList.length;
+        this.pcMsg = this.t('域名端到端检测通过 ', 'Domain end-to-end check passed ') + gated.length.toString() +
+          this.t(' 个，继续质量预检…', ' nodes; continuing quality pre-check…');
+      }
       const res: PrecheckResult = await Scanner.stagePrecheck(c, this.pingList.slice(), hooks, myToken);
       if (!alive()) {
         // 被停止或被新一轮顶掉：必须复位预检态，否则按钮会永远卡在「预检中…」
@@ -1923,6 +2018,12 @@ struct Index {
     this.clearScanTimers();
     this.stopHeartbeat();
     this.phaseText = this.t('已停止', 'Stopped');
+    if (kind === 1) {
+      this.scanStopped = true;
+      this.scanDone = this.scanDoneRaw;
+      this.scanTotal = this.scanTotalRaw;
+      this.scanPassed = this.scanPassedRaw;
+    }
     this.addLog(kind === 2
       ? this.t('用户停止了质量预检', 'User stopped the quality pre-check')
       : (kind === 3 ? this.t('用户停止了测速', 'User stopped the speed test') : this.t('用户停止了扫描', 'User stopped the scan')));
@@ -2017,6 +2118,9 @@ struct Index {
     this.total = this.totalRaw;
     this.passed = this.passedRaw;
     this.failed = this.failedRaw;
+    this.scanDone = this.scanDoneRaw;
+    this.scanTotal = this.scanTotalRaw;
+    this.scanPassed = this.scanPassedRaw;
     if (this.scanning && this.progTimer < 0) {
       this.scheduleProgressSync();
     }
@@ -2551,12 +2655,37 @@ struct Index {
     return Math.round(d).toString() + ' ms';
   }
 
-  /** 丢包率文案：分母是真实发出的探测次数；尚未探测显示 — */
+  /** 连接成功率文案：成功率 = 1 − 丢包率（分母是真实发出的探测次数）；尚未探测显示 — */
   lossLabel(c: Candidate): string {
-    if (c.pingSent <= 0) {
-      return this.t('连接失败 —', 'link fail —');
+    const pct: number = this.successPctOf(c.pingSent > 0 ? c.lossRate : -1);
+    if (pct < 0) {
+      return this.t('连接成功 —', 'link success —');
     }
-    return this.t('连接失败 ', 'link fail ') + Math.round(c.lossRate * 100).toString() + '%';
+    return this.t('连接成功 ', 'link success ') + pct.toString() + '%';
+  }
+
+  /** 丢包率(0..1) → 连接成功率(0..100)；未知返回 -1 */
+  private successPctOf(lossRate: number): number {
+    if (!(lossRate >= 0)) {
+      return -1;
+    }
+    const r: number = Math.min(1, Math.max(0, lossRate));
+    return Math.round((1 - r) * 100);
+  }
+
+  /** 连接成功率配色：100% 绿、≥50% 黄、<50% 红、未知灰（与测速速度的红黄绿语义一致） */
+  private successColorOf(lossRate: number): string {
+    const pct: number = this.successPctOf(lossRate);
+    if (pct < 0) {
+      return this.txt3();
+    }
+    if (pct >= 100) {
+      return OK_C;
+    }
+    if (pct >= 50) {
+      return WARN_C;
+    }
+    return BAD_C;
   }
 
   /** 地区文案：带旗帜（未知地区只显示文字） */
@@ -2818,6 +2947,96 @@ struct Index {
     .alignItems(HorizontalAlign.Start)
   }
 
+  /** 扫描页专用进度：短状态 + 百分比 + 采样数 / 采样进度 / 通过数，不展示技术阶段长文案 */
+  @Builder ScanProgressStrip() {
+    Column() {
+      Row() {
+        Text(this.scanStatusLabel())
+          .fontSize(12)
+          .lineHeight(16)
+          .fontColor(this.scanRunning() ? this.accentText() : this.txt2())
+          .maxLines(1)
+        Blank()
+        Text(this.scanProgressPct().toFixed(1) + '%')
+          .fontSize(11)
+          .fontColor(this.txt3())
+          .maxLines(1)
+      }
+      .width('100%')
+
+      Stack({ alignContent: Alignment.Start }) {
+        Row()
+          .width('100%')
+          .height(8)
+          .backgroundColor(this.soft())
+          .borderRadius(4)
+        Row()
+          .width(this.scanProgressPct().toFixed(1) + '%')
+          .height(8)
+          .linearGradient({ angle: 90, colors: this.progressTint() })
+          .borderRadius(4)
+      }
+      .width('100%')
+      .height(8)
+      .margin({ top: 6 })
+
+      Row() {
+        Row({ space: 4 }) {
+          Text(this.t('采样数', 'Samples')).fontSize(11).fontColor(this.txt3())
+          Text(this.scanSampleLabel()).fontSize(11).fontColor(this.txt()).fontWeight(FontWeight.Medium)
+        }
+        Row({ space: 4 }) {
+          Text(this.t('采样进度', 'Progress')).fontSize(11).fontColor(this.txt3())
+          Text(this.scanProgressText()).fontSize(11).fontColor(this.txt()).fontWeight(FontWeight.Medium)
+        }
+        Row({ space: 4 }) {
+          Text(this.t('通过数', 'Passed')).fontSize(11).fontColor(this.txt3())
+          Text(this.scanPassed.toString()).fontSize(11).fontColor(this.accentText()).fontWeight(FontWeight.Medium)
+        }
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.SpaceBetween)
+      .margin({ top: 6 })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  private scanRunning(): boolean {
+    return this.scanning && this.taskKind === 1;
+  }
+
+  private scanStatusLabel(): string {
+    if (this.scanRunning()) {
+      return this.scanTotal > 0 ? this.t('筛选中', 'Scanning') : this.t('准备中', 'Preparing');
+    }
+    if (this.scanStopped) {
+      return this.t('已停止', 'Stopped');
+    }
+    if (this.scanTotal > 0 || this.scanSample >= 0) {
+      return this.t('已完成', 'Finished');
+    }
+    return this.t('待开始', 'Not started');
+  }
+
+  private scanProgressPct(): number {
+    return this.scanTotal > 0 ? Math.min(100, this.scanDone * 100 / this.scanTotal) : 0;
+  }
+
+  private scanSampleLabel(): string {
+    const v: number = this.scanSample >= 0
+      ? this.scanSample
+      : Math.min(50000, Math.max(0, this.intOf(this.sampleText, REC_SAMPLE_COUNT)));
+      return v <= 0 ? this.t('全段 50000', 'All · 50000') : v.toString();
+  }
+
+  private scanProgressText(): string {
+    if (this.scanTotal <= 0) {
+      return '—';
+    }
+    return this.scanDone.toString() + ' / ' + this.scanTotal.toString();
+  }
+
   /** 扫描页进度：阶段 + 计数（含通过/未通过与可用数）+ 百分比 */
   /** 进度数据按 kind 分派：0=扫描 1=筛选预检 2=测速（供 ProgressStrip 在 builder 内读取，保证状态依赖成立） */
   private progInfo(kind: number): ProgressInfo {
@@ -2847,19 +3066,11 @@ struct Index {
   }
 
   private scanProgress(): ProgressInfo {
-    const pct: number = this.total > 0 ? Math.min(100, this.done * 100 / this.total) : 0;
-    const running: boolean = this.scanning;
-    const finished: boolean = !running && this.total > 0 && this.done >= this.total;
-    let stage: string = this.t('待开始', 'Not started');
-    if (running) {
-      stage = this.phaseText.length > 0 ? this.phaseText : this.progressLabel();
-    } else if (this.total > 0) {
-      stage = finished ? this.t('已完成', 'Finished') : this.t('已停止', 'Stopped');
-    }
-    let counter: string = this.done.toString() + ' / ' + this.total.toString() + ' · ' + pct.toFixed(1) + '%';
-    if (this.pingList.length > 0) {
-      counter += this.t(' · 可用 ', ' · available ') + this.pingList.length.toString();
-    }
+    const pct: number = this.scanProgressPct();
+    const running: boolean = this.scanRunning();
+    const finished: boolean = !running && !this.scanStopped && (this.scanTotal > 0 || this.scanSample >= 0);
+    const stage: string = this.scanStatusLabel();
+    const counter: string = this.scanProgressText() + ' · ' + this.t('通过 ', 'passed ') + this.scanPassed.toString();
     return { pct: pct, stage: stage, counter: counter, running: running, finished: finished };
   }
 
@@ -3766,6 +3977,14 @@ struct Index {
     this.total = 0;
     this.doneRaw = 0;
     this.totalRaw = 0;
+    this.scanDone = 0;
+    this.scanTotal = 0;
+    this.scanPassed = 0;
+    this.scanStopped = false;
+    this.scanSample = -1;
+    this.scanDoneRaw = 0;
+    this.scanTotalRaw = 0;
+    this.scanPassedRaw = 0;
     this.precheckActive = false;
     this.precheckDone = false;
     this.pcChecked = 0;
@@ -5068,7 +5287,7 @@ struct Index {
             .margin({ top: 10, bottom: 2 })
         } else {
           Column() {
-            this.ProgressStrip(0)
+            this.ScanProgressStrip()
           }
           .width('100%')
           .margin({ top: 12, bottom: 2 })
@@ -5400,6 +5619,16 @@ struct Index {
         .width('100%')
         .margin({ top: 12 })
 
+        if (this.intOf(this.sampleText, REC_SAMPLE_COUNT) <= 0) {
+          Text(this.t('采样数 0 = 全段均匀采样 50000 个（IPv6 全部 /48 各取 78~79 个，IPv4 全部 /24 各取 10~11 个）',
+            '0 = 50,000 addresses spread across all ranges (78–79 per IPv6 /48, 10–11 per IPv4 /24)'))
+            .fontSize(11)
+            .lineHeight(16)
+            .fontColor(this.txt3())
+            .width('100%')
+            .margin({ top: 4 })
+        }
+
         Row({ space: 10 }) {
           this.ParamCell(this.t('延迟上限 ms', 'Latency cap ms'), 'lat', 'lat-' + this.cfgRev.toString(), true, (v: string) => {
             this.latencyText = v;
@@ -5581,6 +5810,8 @@ struct Index {
             this.ParamCell(this.t('测速域名（可选）', 'Test domain (optional)'), 'domain', 'spd-domain-' + this.cfgRev.toString(), false,
               (v: string) => {
                 this.domain = v;
+                // 域名变了：上一轮的预检结论（含端到端检测）作废
+                this.precheckDone = false;
                 this.scheduleScanSave();
               })
             Text(this.t('解析测试', 'Resolve test'))
@@ -5605,10 +5836,10 @@ struct Index {
               Text(this.t('域名端到端检测', 'Domain end-to-end check'))
                 .fontSize(13)
                 .fontColor(this.txt())
-              Text(this.t('开启后，正式测速前用该域名对入选节点逐个做一次 HTTPS 请求；需同时填写有效域名，否则不执行', 'When on, each selected node gets one HTTPS request to this domain before the speed test; requires a valid domain, otherwise skipped'))
+              Text(this.t('开启后，第一轮通过后、质量预检前用该域名逐个做一次 HTTPS 请求，先淘汰边缘拒绝（403/1034、421）的节点；需同时填写有效域名，否则不执行', 'When on, each round-1 node gets one HTTPS request to this domain before quality pre-check (drops 403/1034 and 421 nodes); requires a valid domain, otherwise skipped'))
                 .fontSize(10)
                 .fontColor(this.txt3())
-                .maxLines(2)
+                .maxLines(3)
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
@@ -5616,6 +5847,8 @@ struct Index {
               .selectedColor(this.accent())
               .onChange((on: boolean) => {
                 this.domainCheck = on;
+                // 开关变了：上一轮的预检结论作废
+                this.precheckDone = false;
                 this.scheduleScanSave();
                 if (on && !DnsService.isValidDomain(this.domain)) {
                   this.toast(this.t('已开启域名端到端检测：请先填写有效域名，否则本次不会执行', 'End-to-end check enabled: fill in a valid domain, otherwise it will be skipped'));
@@ -7930,7 +8163,7 @@ struct Index {
                   .margin({ right: 8 })
                 Text(this.lossLabel(c))
                   .fontSize(11)
-                  .fontColor(this.txt3())
+                  .fontColor(this.successColorOf(c.pingSent > 0 ? c.lossRate : -1))
                   .maxLines(1)
                   .margin({ right: 8 })
                 Text(this.speedLabel(c))
@@ -9800,7 +10033,7 @@ struct Index {
     vm.delayScore = n.delayScore;
     vm.speedScore = n.speedScore;
     vm.finalScore = n.finalScore;
-    vm.statusText = n.status;
+    vm.statusText = this.historyCardLabel(n);
     vm.rounds = [];
     const fails: string[] = [];
     for (let i = 0; i < n.rounds.length; i++) {
@@ -9884,7 +10117,7 @@ struct Index {
       Row() {
         Text(this.t('轮次', 'Round')).fontSize(9).fontColor(this.txt3()).layoutWeight(0.9)
         Text(this.t('延迟', 'Latency')).fontSize(9).fontColor(this.txt3()).layoutWeight(1.4).textAlign(TextAlign.End)
-        Text(this.t('连接', 'Link')).fontSize(9).fontColor(this.txt3()).layoutWeight(1.1).textAlign(TextAlign.End)
+        Text(this.t('成功率', 'Success')).fontSize(9).fontColor(this.txt3()).layoutWeight(1.1).textAlign(TextAlign.End)
         Text(this.t('速度 MB/s', 'MB/s')).fontSize(9).fontColor(this.txt3()).layoutWeight(1.4).textAlign(TextAlign.End)
         Text(this.t('状态', 'State')).fontSize(9).fontColor(this.txt3()).layoutWeight(2.0).textAlign(TextAlign.End)
       }
@@ -9903,9 +10136,9 @@ struct Index {
             .fontColor(r.latencyMs >= 0 ? this.txt2() : this.txt3())
             .layoutWeight(1.4)
             .textAlign(TextAlign.End)
-          Text(r.lossRate >= 0 ? Math.round(r.lossRate).toString() + '%' : '—')
+          Text(this.roundSuccessText(r))
             .fontSize(10)
-            .fontColor(r.lossRate > 0 ? WARN_C : (r.lossRate >= 0 ? this.txt2() : this.txt3()))
+            .fontColor(this.roundSuccessColor(r))
             .layoutWeight(1.1)
             .textAlign(TextAlign.End)
           Text(r.ok ? r.mbps.toFixed(2) : '—')
@@ -9973,7 +10206,7 @@ struct Index {
           .maxLines(1)
         Text(this.lossOfVm(vm))
           .fontSize(11)
-          .fontColor(this.txt3())
+          .fontColor(this.successColorOf(vm.lossRate))
           .maxLines(1)
         Blank()
         if (vm.pending) {
@@ -10102,10 +10335,43 @@ struct Index {
   }
 
   private lossOfVm(vm: NodeVM): string {
-    if (vm.lossRate < 0) {
-      return this.t('连接失败 —', 'link fail —');
+    const pct: number = this.successPctOf(vm.lossRate);
+    if (pct < 0) {
+      return this.t('连接成功 —', 'link success —');
     }
-    return this.t('连接失败 ', 'link fail ') + vm.lossRate.toFixed(0) + '%';
+    return this.t('连接成功 ', 'link success ') + pct.toString() + '%';
+  }
+
+  /** 历史节点卡右侧文案：与当前测速页单轮卡片同口径，成功测速显示有效速度而不是“测速成功” */
+  private historyCardLabel(n: HistoryNode): string {
+    const eff: number = typeof n.speedEffMbps === 'number' && n.speedEffMbps > 0
+      ? n.speedEffMbps : n.speedAvgMbps;
+    if (n.successRounds > 0 && eff >= 0.01) {
+      const base: string = eff >= 10 ? eff.toFixed(1) : eff.toFixed(2);
+      const below: boolean = n.status.indexOf('未达标') >= 0 || n.status.indexOf('below target') >= 0;
+      return base + ' MB/s' + (below ? this.t(' 未达标', ' below target') : '');
+    }
+    if (n.rounds.length > 0 || n.status.indexOf('测速失败') >= 0 || n.status.indexOf('failed') >= 0) {
+      return this.t('测速失败', 'Speed failed');
+    }
+    return n.status;
+  }
+
+  /** 逐轮成功率：RoundVM.lossRate 已是百分数(0..100) */
+  private roundSuccessText(r: RoundVM): string {
+    if (!(r.lossRate >= 0)) {
+      return '—';
+    }
+    const loss: number = Math.min(100, Math.max(0, r.lossRate));
+    return Math.round(100 - loss).toString() + '%';
+  }
+
+  /** 逐轮成功率配色：RoundVM.lossRate 为 0..100 的丢包百分数 */
+  private roundSuccessColor(r: RoundVM): string {
+    if (!(r.lossRate >= 0)) {
+      return this.txt3();
+    }
+    return this.successColorOf(Math.min(100, Math.max(0, r.lossRate)) / 100);
   }
 
   private speedColorOfVm(vm: NodeVM): string {
@@ -10221,6 +10487,7 @@ struct Index {
   /**
    * 走势：延迟与速度各自一张独立折线图（0=延迟，1=速度）。
    * 每张图带纵轴刻度（各自量程）与横轴时间；最新一次直接标出数值。
+   * 延迟图纵轴倒置（越小越高：低延迟在上、高延迟在下）；速度图常规方向（越大越高）。
    */
   private drawTrend(which: number): void {
     const arr: number[] = which === 0 ? this.trendLat : this.trendSpd;
@@ -10241,6 +10508,7 @@ struct Index {
     ctx.clearRect(0, 0, w, h);
     const r: number[] = this.trendRange(arr);
     const span: number = r[1] - r[0];
+    const invert: boolean = which === 0;
     const labelColor: string = this.dark ? 'rgba(255,255,255,0.52)' : 'rgba(15,23,42,0.52)';
 
     // 纵轴：3 条刻度线 + 数值（各自量程）
@@ -10252,7 +10520,7 @@ struct Index {
     ctx.textBaseline = 'middle';
     for (let g = 0; g <= 2; g++) {
       const y: number = padT + plotH * g / 2;
-      const v: number = r[1] - span * g / 2;
+      const v: number = invert ? r[0] + span * g / 2 : r[1] - span * g / 2;
       ctx.beginPath();
       ctx.moveTo(padL, y);
       ctx.lineTo(w - padR, y);
@@ -10276,7 +10544,7 @@ struct Index {
     }
 
     // 折线
-    this.drawTrendSeries(ctx, arr, which === 0 ? OK_C : this.accent(), padL, padT, plotH, step);
+    this.drawTrendSeries(ctx, arr, which === 0 ? OK_C : this.accent(), padL, padT, plotH, step, invert);
 
     // 最新一次：把数值直接写在最后一个点旁
     let last: number = -1;
@@ -10290,7 +10558,7 @@ struct Index {
       return;
     }
     const lx: number = padL + step * last;
-    const ly: number = padT + (1 - (arr[last] - r[0]) / span) * plotH;
+    const ly: number = padT + (invert ? (arr[last] - r[0]) / span : 1 - (arr[last] - r[0]) / span) * plotH;
     const text: string = this.trendAxis(arr[last], which) + (which === 0 ? ' ms' : ' MB/s');
     ctx.font = '10vp sans-serif';
     ctx.fillStyle = which === 0 ? OK_C : this.accent();
@@ -10328,7 +10596,7 @@ struct Index {
   }
 
   private drawTrendSeries(ctx: CanvasRenderingContext2D, arr: number[], color: string,
-    padL: number, padT: number, plotH: number, step: number): void {
+    padL: number, padT: number, plotH: number, step: number, invert: boolean): void {
     const r: number[] = this.trendRange(arr);
     const span: number = r[1] - r[0];
     let started: boolean = false;
@@ -10340,7 +10608,7 @@ struct Index {
       }
       const x: number = padL + step * i;
       const t: number = (arr[i] - r[0]) / span;
-      const y: number = padT + (1 - t) * plotH;
+      const y: number = padT + (invert ? t : 1 - t) * plotH;
       if (!started) {
         ctx.moveTo(x, y);
         started = true;
@@ -10360,7 +10628,7 @@ struct Index {
       }
       const x: number = padL + step * i;
       const t: number = (arr[i] - r[0]) / span;
-      const y: number = padT + (1 - t) * plotH;
+      const y: number = padT + (invert ? t : 1 - t) * plotH;
       ctx.beginPath();
       ctx.arc(x, y, 2.2, 0, Math.PI * 2);
       ctx.fillStyle = color;
@@ -10744,4 +11012,3 @@ interface CardClearK {
 const LG_BLUR_MAX: number = 22;
 /** 底部峰值折算比例：原底部条带峰值 16vp / 顶部 22vp，使一次调用同时还原两端强度 */
 const LG_BOTTOM_RATIO: number = 16 / 22;
-
