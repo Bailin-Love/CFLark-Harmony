@@ -39,6 +39,11 @@ export class Changelog {
           kind: ChangeKind.IMPROVE,
           zh: '历史记录走势图更紧凑：延迟与速度两张走势图的高度从 112vp 收紧到 88vp，宽度保持满宽；手机和平板上都减少纵向占用，历史列表能多露出一条左右。',
           en: 'More compact history trend charts: the latency and speed charts are now 88vp tall instead of 112vp while keeping their full width, so phones and tablets save vertical space and show more history entries at a glance.'
+        },
+        {
+          kind: ChangeKind.IMPROVE,
+          zh: '页面背景启用组缓存：把壁纸/默认渐变、可读性蒙版与极光层统一放进独立背景容器并开启组缓存，滚动时不再连带整屏背景反复光栅化，降低 GPU 占用、让滚动更顺畅，观感保持不变；自定义背景图与默认渐变背景均生效。',
+          en: 'Page backdrop is now group-cached: the wallpaper or default gradient, readability scrim and aurora layer live in one dedicated backdrop container with group caching enabled, so scrolling no longer re-rasterizes the whole backdrop each frame. This lowers GPU work and keeps scrolling smoother without changing the look, for both custom wallpapers and the default gradient.'
         }
       ]
     },

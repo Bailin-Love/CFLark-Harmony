@@ -2708,52 +2708,61 @@ struct Index {
     Stack({ alignContent: Alignment.BottomEnd }) {
       // 页面底色：有自定义背景图时用图片（objectFit Cover 自适应手机/平板/电脑），
       // 并在其上叠一层半透明蒙版保证文字可读；没设置时回落到渐变。
-      if (this.bgPath.length > 0 && !this.bgLoadFailed) {
-        Image('file://' + this.bgPath)
-          .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Cover)
-          .blur(this.bgBlurPx())
-          .brightness(this.bgBrightFactor())
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-          .onError(() => {
-            // 背景文件被删/损坏：本次运行先回落到渐变，但不动用户已保存的背景设置
-            this.bgLoadFailed = true;
-            this.toast(this.t('背景图读取失败，已临时使用默认背景', 'Failed to load the background; using the default for now'));
-          })
-        // 可读性薄纱：浅色压白、深色压黑，保留模糊与图片层次
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.bgScrim())
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-          .hitTestBehavior(HitTestMode.None)
-      } else {
-        Column()
-          .width('100%')
-          .height('100%')
-          .linearGradient({
-            angle: 160,
-            colors: this.dark
-              ? [['#0C0D12', 0.0], ['#171A24', 0.45], ['#202433', 1.0]]
-              : [['#EAEFF6', 0.0], ['#E3E9F2', 0.55], ['#DBE3EE', 1.0]]
-          })
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-        if (!this.dark) {
-          // 浅色环境光：主题色极淡渐变，避免整屏纯白刺眼
+      // 静态背景统一放进独立容器并开启组缓存：滚动时页面内容层重绘不再连带整屏
+      // 重光栅化背景（图片/模糊/渐变/极光层），观感不变。
+      Stack() {
+        if (this.bgPath.length > 0 && !this.bgLoadFailed) {
+          Image('file://' + this.bgPath)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Cover)
+            .blur(this.bgBlurPx())
+            .brightness(this.bgBrightFactor())
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+            .onError(() => {
+              // 背景文件被删/损坏：本次运行先回落到渐变，但不动用户已保存的背景设置
+              this.bgLoadFailed = true;
+              this.toast(this.t('背景图读取失败，已临时使用默认背景', 'Failed to load the background; using the default for now'));
+            })
+          // 可读性薄纱：浅色压白、深色压黑，保留模糊与图片层次
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor(this.bgScrim())
+            .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+            .hitTestBehavior(HitTestMode.None)
+        } else {
           Column()
             .width('100%')
             .height('100%')
             .linearGradient({
-              angle: 200,
-              colors: [[this.accentRgba(0.10), 0.0], [this.accentRgba(0.0), 0.45],
-                [this.accentRgba(0.04), 1.0]]
+              angle: 160,
+              colors: this.dark
+                ? [['#0C0D12', 0.0], ['#171A24', 0.45], ['#202433', 1.0]]
+                : [['#EAEFF6', 0.0], ['#E3E9F2', 0.55], ['#DBE3EE', 1.0]]
             })
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-            .hitTestBehavior(HitTestMode.None)
+          if (!this.dark) {
+            // 浅色环境光：主题色极淡渐变，避免整屏纯白刺眼
+            Column()
+              .width('100%')
+              .height('100%')
+              .linearGradient({
+                angle: 200,
+                colors: [[this.accentRgba(0.10), 0.0], [this.accentRgba(0.0), 0.45],
+                  [this.accentRgba(0.04), 1.0]]
+              })
+              .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+              .hitTestBehavior(HitTestMode.None)
+          }
+          this.AuroraLayer()
         }
-        this.AuroraLayer()
       }
+      .width('100%')
+      .height('100%')
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      .hitTestBehavior(HitTestMode.None)
+      .renderGroup(true)
 
       // 正常流式布局：标题区在最顶上直接占位，不再用覆盖层遮罩
         // 顶层：标题层，与模糊条同一垂直位置，全程不做任何模糊
