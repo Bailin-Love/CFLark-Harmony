@@ -10496,7 +10496,7 @@ struct Index {
     if (w <= 0 || n < 1) {
       return;
     }
-    const h: number = 112;
+    const h: number = 88;
     const padL: number = 42;
     const padR: number = 12;
     const padT: number = 18;
@@ -10844,7 +10844,7 @@ struct Index {
 
       Canvas(which === 0 ? this.trendCtxLat : this.trendCtxSpd)
         .width('100%')
-        .height(112)
+        .height(88)
         .onReady(() => {
           this.drawTrend(which);
         })

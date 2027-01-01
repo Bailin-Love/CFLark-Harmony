@@ -32,6 +32,17 @@ export interface ChangelogEntry {
 export class Changelog {
   private static readonly DATA: ChangelogEntry[] = [
     {
+      version: '1.4.7',
+      date: '2027-01-01',
+      items: [
+        {
+          kind: ChangeKind.IMPROVE,
+          zh: '历史记录走势图更紧凑：延迟与速度两张走势图的高度从 112vp 收紧到 88vp，宽度保持满宽；手机和平板上都减少纵向占用，历史列表能多露出一条左右。',
+          en: 'More compact history trend charts: the latency and speed charts are now 88vp tall instead of 112vp while keeping their full width, so phones and tablets save vertical space and show more history entries at a glance.'
+        }
+      ]
+    },
+    {
       version: '1.4.6',
       date: '2026-12-31',
       items: [
